@@ -12,7 +12,7 @@
 
 ## DeepSeek 控制台练习版
 
-仓库新增了独立的 [DeepSeek 控制台版](deepseek-console/README.md)，通过本地服务调用 DeepSeek API，识别章节练习题并辅助作答。原有 V3 脚本入口保持不变。
+仓库新增了独立的 [DeepSeek 控制台版](deepseek-console/README.md)，通过本地服务调用 DeepSeek API，识别章节练习题并辅助作答。原有 V3 脚本入口保持不变。考试场景请使用 [desktop-cli](desktop-cli/README.md) 的考试辅助模式（支持交互菜单 `[E]`、命令行 `--exam` 或 `--web` 控制台勾选考试辅助）。
 
 
 ## 文件说明
