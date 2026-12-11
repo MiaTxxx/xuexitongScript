@@ -3061,6 +3061,149 @@ async function testExamAssistE2E() {
     }
 }
 
+async function testUnavailableQuizAutoSkipE2E() {
+    console.log('[TEST 15] 回归测试：连续测验切换无 quizBusy 死锁（4.2已完成测验 -> 5.1未创建完成测验 -> 软弹窗确认 -> 5.2视频起播）...');
+    const server = createServer((req, res) => {
+        const url = new URL(req.url, 'http://127.0.0.1');
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        if (url.pathname === '/work/done-quiz') {
+            res.end(`<!doctype html><html><body>
+                <div>章节测验 已完成 本次成绩 100 分 我的答案：A</div>
+            </body></html>`);
+            return;
+        }
+        if (url.pathname === '/work/empty-uncreated') {
+            res.end(`<!doctype html><html><body>
+                <div class="work-header"><span>章节测验</span><span class="badge">教师未创建完成该测验</span></div>
+            </body></html>`);
+            return;
+        }
+        if (url.pathname === '/knowledge/cards') {
+            const unit = url.searchParams.get('unit') || '1';
+            if (unit === '1') {
+                res.end(`<!doctype html><html><body>
+                    <div class="ans-attach-ct ans-job-finished">
+                        <iframe src="/work/done-quiz" width="600" height="200"></iframe>
+                    </div>
+                    <script>window.mArg = { attachments: [{ type: 'workid', job: true, isPassed: true }] };</script>
+                </body></html>`);
+                return;
+            }
+            if (unit === '2') {
+                res.end(`<!doctype html><html><body>
+                    <div class="ans-attach-ct">
+                        <iframe src="/work/empty-uncreated" width="600" height="200"></iframe>
+                    </div>
+                    <script>window.mArg = { attachments: [{ type: 'workid', job: true, isPassed: false }] };</script>
+                </body></html>`);
+                return;
+            }
+            res.end(`<!doctype html><html><body>
+                <div class="ans-attach-ct">
+                    <video id="video_html5_api" src="motor5_2.mp4" width="320" height="180"></video>
+                </div>
+                <script>
+                    window.mArg = { attachments: [{ type: 'video', job: true, isPassed: false }] };
+                    const v = document.getElementById('video_html5_api');
+                    Object.defineProperty(v, 'readyState', { get: () => 4 });
+                    Object.defineProperty(v, 'duration', { get: () => 300 });
+                    v.play = function () { window.top.__motorUnit3Played = true; return Promise.resolve(); };
+                </script>
+            </body></html>`);
+            return;
+        }
+        res.end(`<!doctype html><html><body>
+            <div class="prev_title" id="stepTitle" title="4.2章节测验">4.2章节测验</div>
+            <div id="coursetree">
+                <ul><li>
+                    <div class="posCatalog_select posCatalog_active" id="u1">
+                        <span class="posCatalog_name" title="4.2 章节测验">4.2 章节测验</span>
+                        <span class="icon_Completed"></span>
+                    </div>
+                    <div class="posCatalog_select" id="u2">
+                        <span class="posCatalog_name" title="5.1 章节测试">5.1 章节测试</span>
+                        <span class="catalog_points_yi">1</span>
+                    </div>
+                    <div class="posCatalog_select" id="u3">
+                        <span class="posCatalog_name" title="5.2 双向晶闸管的工作原理">5.2 双向晶闸管的工作原理</span>
+                    </div>
+                </li></ul>
+            </div>
+            <iframe id="cardsFrame" src="/knowledge/cards?unit=1" width="700" height="360"></iframe>
+            <button id="prevNextFocusNext" onclick="handleNextClick()">下一节</button>
+            <div id="softTip" class="maskDiv jobFinishTip" style="display:none">
+                <div>当前章节还有任务点未完成，确定进入下一节吗？</div>
+                <a class="nextChapter" onclick="reallyGoUnit3()">下一节</a>
+            </div>
+            <script>
+                window.__curUnit = 1;
+                function handleNextClick() {
+                    if (window.__curUnit === 1) {
+                        window.__curUnit = 2;
+                        document.getElementById('u1').classList.remove('posCatalog_active');
+                        document.getElementById('u2').classList.add('posCatalog_active');
+                        document.getElementById('stepTitle').title = '5.1 章节测试';
+                        document.getElementById('stepTitle').textContent = '5.1 章节测试';
+                        document.getElementById('cardsFrame').setAttribute('src', '/knowledge/cards?unit=2');
+                    } else if (window.__curUnit === 2) {
+                        document.getElementById('softTip').style.display = 'block';
+                    }
+                }
+                function reallyGoUnit3() {
+                    window.__curUnit = 3;
+                    document.getElementById('softTip').style.display = 'none';
+                    document.getElementById('u2').classList.remove('posCatalog_active');
+                    document.getElementById('u3').classList.add('posCatalog_active');
+                    document.getElementById('stepTitle').title = '5.2 双向晶闸管的工作原理';
+                    document.getElementById('stepTitle').textContent = '5.2 双向晶闸管的工作原理';
+                    document.getElementById('cardsFrame').setAttribute('src', '/knowledge/cards?unit=3');
+                }
+            </script>
+        </body></html>`);
+    });
+
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const port = server.address().port;
+    const browser = new ManagedBrowser({ headless: true });
+    const logs = [];
+    const startedAt = Date.now();
+    try {
+        await browser.launch();
+        await browser.navigate(`http://127.0.0.1:${port}/mycourse/studentstudy`, 10000);
+        await browser.pageCdp.send('Runtime.addBinding', { name: '__xxtHostSend' });
+        browser.pageCdp.on('Runtime.bindingCalled', (params) => {
+            if (params.name !== '__xxtHostSend') return;
+            const msg = JSON.parse(params.payload);
+            if (msg.type === 'log') logs.push(msg.message);
+        });
+
+        await browser.pageCdp.evaluate(
+            buildPageAgentScript({ mode: 'full', playbackRate: 2.0, autoSubmit: true }),
+            { returnByValue: false },
+        );
+
+        let played3 = false;
+        for (let i = 0; i < 60; i++) {
+            await new Promise((r) => setTimeout(r, 300));
+            const ok = await browser.pageCdp.evaluate('Boolean(window.__motorUnit3Played)').catch(() => false);
+            if (ok) {
+                played3 = true;
+                break;
+            }
+        }
+        const elapsedMs = Date.now() - startedAt;
+        assert.equal(played3, true, '连续两节测验（4.2已完成 -> 5.1未创建完成）绝不能因 quizBusy 死锁停在切换步骤中，应顺利起播 5.2 视频');
+        assert.ok(logs.some((l) => l.includes('当前章节测验已完成，自动进入下一节')), '4.2 已完成测验应正常推进');
+        assert.ok(logs.some((l) => l.includes('教师未创建完成该测验') && l.includes('自动跳过')), '5.1 未创建测验应自动跳过（绝不被 quizBusy 吞掉）');
+        assert.equal(logs.some((l) => l.includes('.2章节测验')), false, '步骤名去序号不应残留 .2 前缀');
+        assert.ok(elapsedMs < 20000, `连续测验跳过并起播视频应在 20 秒内完成（实际 ${elapsedMs}ms）`);
+        console.log(`  [OK] 连续测验无 quizBusy 死锁（4.2已完成 -> 5.1未创建跳过+软弹窗 -> 5.2视频起播）全链路通过（耗时 ${elapsedMs}ms）`);
+    } finally {
+        await browser.close();
+        server.close();
+    }
+}
+
 await testSyntaxAndUpstream();
 await testConhostUiAndDeepSeek();
 await testNativeQrViewer();
@@ -3075,4 +3218,5 @@ await testLiveReplayCompletionE2E();
 await testWebControlServer();
 await testBuiltExe();
 await testExamAssistE2E();
-console.log('\n全部 14 组测试全部通过！');
+await testUnavailableQuizAutoSkipE2E();
+console.log('\n全部 15 组测试全部通过！');

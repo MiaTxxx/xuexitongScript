@@ -86,6 +86,7 @@ export function buildPageAgentScript(options = {}) {
     const BLANK_KINDS = new Set(['填空题']);
     const kindPattern = /[\\[【](单选题|多选题|不定项选择题|判断题|填空题|简答题|论述题|问答题|名词解释|材料分析题|计算题|主观题|分析题|应用题|辨析题|案例分析题)[\\]】]/;
     const isMultiKind = (kind) => kind === '多选题' || kind === '不定项选择题';
+    const isChapterTestTitle = (title) => /^(?:章节测验|章节测试|随堂测验|随堂测试|课后测验|课后测试|单元测验|单元测试|小节测验|小节测试)$/.test(clean(title));
 
     function courseDocuments() {
         const result = [];
@@ -104,7 +105,7 @@ export function buildPageAgentScript(options = {}) {
         const activeTab = document.querySelector('.prev_ul li.active, .tabtags .active');
         if (activeTab) {
             const raw = clean(activeTab.getAttribute('title') || activeTab.textContent);
-            const stripped = raw.replace(/^\\d+\\s*/, '');
+            const stripped = raw.replace(/^\\d+(?:\\.\\d+)*\\s*[.、．]?\\s*/, '');
             if (stripped) return stripped;
         }
         return '';
@@ -284,7 +285,7 @@ export function buildPageAgentScript(options = {}) {
         });
         if (scoreShown) return true;
         const activeTabTitle = getActiveTabStepTitle();
-        let isQuizStep = activeTabTitle === '章节测验';
+        let isQuizStep = isChapterTestTitle(activeTabTitle);
         if (!activeTabTitle) {
             const cardsFrame = Array.from(document.querySelectorAll('iframe[src*="/knowledge/cards"]'))
                 .find((frame) => frame.getClientRects().length > 0);
@@ -295,6 +296,22 @@ export function buildPageAgentScript(options = {}) {
             }
         }
         return Boolean(isQuizStep && document.querySelector('.posCatalog_active .icon_Completed'));
+    }
+
+    function detectQuizUnavailableReason() {
+        const docs = courseDocuments();
+        for (const doc of docs) {
+            if (findButton(doc, '提交')) return '';
+        }
+        if (extractQuestions().length > 0) return '';
+        const pattern = /(?:教师|老师)?未创建完成该(?:测验|作业|测试)|(?:该)?(?:测验|作业|测试)(?:尚未|暂未|还未)(?:创建|发布|开放|开始)|(?:测验|作业|测试)(?:已截止|已结束|已过期|已关闭)|未到(?:测验|作业|测试)(?:开放|开始)时间|(?:该)?(?:测验|作业|测试)暂无题目/;
+        for (const doc of docs) {
+            const text = clean(doc.body?.innerText);
+            if (!text) continue;
+            const match = text.match(pattern);
+            if (match) return match[0];
+        }
+        return '';
     }
 
     function isExamPage() {
@@ -1806,7 +1823,13 @@ export function buildPageAgentScript(options = {}) {
             },
 
             async play() {
-                if (stopped || this._manualPaused || this._playInFlight) return;
+                if (stopped || this._manualPaused) return;
+                if (this._playInFlight) {
+                    if (this._state === 'switching') {
+                        this._scheduleTimer(() => this.play(), 500);
+                    }
+                    return;
+                }
                 if (this.configs.mode === 'exam') {
                     if (!this._examMonitorInterval) this._runExamAssist();
                     return;
@@ -1830,7 +1853,7 @@ export function buildPageAgentScript(options = {}) {
                     if (!el) {
                         const stepTitle = this._currentStepTitle();
                         const stillLoading = this._isPageStillLoading();
-                        if (stepTitle && stepTitle !== '视频' && stepTitle !== '章节测验' && this._advanceLearningStep()) {
+                        if (stepTitle && stepTitle !== '视频' && !isChapterTestTitle(stepTitle) && this._advanceLearningStep()) {
                             this._setState('switching');
                             emitLog('info', '当前页签为「' + stepTitle + '」，已自动切换到“视频”页签');
                             this._scheduleTimer(() => this.play(), 2000);
@@ -2096,7 +2119,7 @@ export function buildPageAgentScript(options = {}) {
                 const activeTabTitle = getActiveTabStepTitle();
                 if (activeTabTitle) return activeTabTitle;
                 const prevTitle = document.getElementsByClassName('prev_title')[0];
-                const prevText = prevTitle ? clean(prevTitle.title || prevTitle.textContent).replace(/^\\d+\\s*/, '') : '';
+                const prevText = prevTitle ? clean(prevTitle.title || prevTitle.textContent).replace(/^\\d+(?:\\.\\d+)*\\s*[.、．]?\\s*/, '') : '';
                 if (prevText) return prevText;
                 const cardsInfo = this._inspectCardsAttachments();
                 if (cardsInfo.ready) {
@@ -2119,13 +2142,16 @@ export function buildPageAgentScript(options = {}) {
             },
 
             _isChapterTest() {
-                return this._currentStepTitle() === '章节测验';
+                if (!isChapterTestTitle(this._currentStepTitle())) return false;
+                const cardsInfo = this._inspectCardsAttachments();
+                if (cardsInfo.ready && cardsInfo.hasVideo && !cardsInfo.allVideosPassed) return false;
+                return true;
             },
 
             _advanceLearningStep() {
                 if (this._stepSwitchPending && Date.now() - this._stepSwitchAt < 4000) return true;
                 const currentStepTitle = this._currentStepTitle();
-                if (currentStepTitle === '章节测验' || currentStepTitle === '视频') return false;
+                if (isChapterTestTitle(currentStepTitle) || currentStepTitle === '视频') return false;
 
                 const tabs = Array.from(document.querySelectorAll('.prev_white, .prev_ul li')).filter(visible);
                 const videoTab = tabs.find((el) => {
@@ -2395,7 +2421,7 @@ export function buildPageAgentScript(options = {}) {
                                 const canAutoConfirm = Boolean(popup.nextBtn) && (
                                     Boolean(manualSkip) ||
                                     catalogDone ||
-                                    previousStep === '章节测验' ||
+                                    isChapterTestTitle(previousStep) ||
                                     quizCompleted() ||
                                     !this._findAllCourseVideos().some((item) => !item.finished)
                                 );
@@ -2421,7 +2447,7 @@ export function buildPageAgentScript(options = {}) {
                         }
                         continue;
                     }
-                    if (currentStep === '章节测验') {
+                    if (isChapterTestTitle(currentStep)) {
                         stepReady = true;
                         break;
                     }
@@ -2449,7 +2475,7 @@ export function buildPageAgentScript(options = {}) {
                 this._tryTimes = 0;
                 this._chapterAdvanceTimes = 0;
                 this._videoEl = null;
-                this._initCellData();
+                try { this._initCellData(); } catch { /* ignore */ }
                 this.play();
             },
 
@@ -2568,10 +2594,24 @@ export function buildPageAgentScript(options = {}) {
                 }
 
                 // Full mode: DeepSeek quiz workflow
-                if (stopped || quizBusy) return;
+                if (stopped) return;
+                if (quizBusy) {
+                    // 竞态兜底：若仍处于切换态，延迟重试避免静默吞掉导致永久停在“切换步骤中”
+                    if (this._state === 'switching') {
+                        this._scheduleTimer(() => this.play(), 1000);
+                    }
+                    return;
+                }
                 quizBusy = true;
                 this._runDeepSeekQuiz()
+                    .then((res) => {
+                        quizBusy = false;
+                        if (!stopped && res?.advance) {
+                            this.nextUnit(Boolean(res.manualSkip));
+                        }
+                    })
                     .catch((err) => {
+                        quizBusy = false;
                         this._nextUnitPending = false;
                         this._setState('stopped');
                         const errMsg = '章节测验自动作答停止：' + (err?.message || err);
@@ -2608,11 +2648,21 @@ export function buildPageAgentScript(options = {}) {
 
             async _waitForQuizQuestions() {
                 let submitDoc = null;
+                let unavailableHits = 0;
                 for (let attempt = 0; attempt < 240; attempt++) {
                     if (stopped) throw new Error('脚本已停止');
                     if (quizCompleted()) return null;
                     submitDoc = courseDocuments().find((doc) => findButton(doc, '提交'));
                     if (submitDoc) break;
+                    const unavailableReason = detectQuizUnavailableReason();
+                    if (unavailableReason) {
+                        unavailableHits++;
+                        if (unavailableHits >= 3) {
+                            return { unavailableReason };
+                        }
+                    } else {
+                        unavailableHits = 0;
+                    }
                     if (attempt > 0 && attempt % 30 === 0) {
                         emitLog('info', '测验提交按钮仍在加载（已等待 ' + (attempt / 2) + ' 秒）');
                     }
@@ -2809,16 +2859,18 @@ export function buildPageAgentScript(options = {}) {
             async _runDeepSeekQuiz() {
                 if (quizCompleted()) {
                     emitLog('success', '当前章节测验已完成，自动进入下一节');
-                    await this._goToNextStepFullMode();
-                    return;
+                    return { advance: true, manualSkip: false };
                 }
                 this._setState('quiz_loading');
                 emitLog('info', '进入章节测验，正在识别题目...');
                 const questions = await this._waitForQuizQuestions();
                 if (questions === null) {
                     emitLog('success', '当前章节测验已完成，自动进入下一节');
-                    await this._goToNextStepFullMode();
-                    return;
+                    return { advance: true, manualSkip: false };
+                }
+                if (questions && typeof questions === 'object' && !Array.isArray(questions) && questions.unavailableReason) {
+                    emitLog('warn', '当前章节测验无法作答（' + questions.unavailableReason + '），自动跳过进入下一节...');
+                    return { advance: true, manualSkip: true };
                 }
                 if (questions.length > 50) throw new Error('题目数量超过 50，已停止自动提交');
                 const docs = new Set(questions.map((q) => q.doc));
@@ -2895,8 +2947,7 @@ export function buildPageAgentScript(options = {}) {
                     const confirm = await askHost('confirmQuizSubmit', { answers: answerSummary }, 0);
                     if (!confirm?.submit) {
                         emitLog('warn', '已按你的选择跳过本次提交，进入下一步');
-                        await this._goToNextStepFullMode();
-                        return;
+                        return { advance: true, manualSkip: false };
                     }
                 }
 
@@ -2914,7 +2965,7 @@ export function buildPageAgentScript(options = {}) {
                     count: questions.length,
                     chapterTitle: this._cellData.currentVideoTitle || '',
                 });
-                await this._goToNextStepFullMode();
+                return { advance: true, manualSkip: false };
             },
 
             _validateSingleExamAnswer(q, item) {
