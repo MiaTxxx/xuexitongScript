@@ -1,0 +1,46 @@
+appId: com.miatxxx.xuexitong.desktop
+productName: 学习通桌面端
+copyright: Copyright © 2026 xuexitongScript
+asar: true
+asarUnpack:
+  - electron/engine-worker.mjs
+compression: normal
+directories:
+  output: release
+  buildResources: resources
+files:
+  - dist/**/*
+  - electron/**/*
+  - package.json
+extraResources:
+  - from: .engine-stage
+    to: engine
+    filter:
+      - manifest.json
+      - src/*.mjs
+  - from: resources
+    to: icons
+    filter:
+      - "*.png"
+      - "*.ico"
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  icon: resources/icon.ico
+  artifactName: "${productName}-${version}-win-${arch}.${ext}"
+nsis:
+  artifactName: "${productName}-${version}-win-${arch}-setup.${ext}"
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  perMachine: false
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: 学习通桌面端
+  deleteAppDataOnUninstall: false
+portable:
+  artifactName: "${productName}-${version}-win-${arch}-portable.${ext}"

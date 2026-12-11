@@ -1,0 +1,38 @@
+{
+  "name": "xuexitong-desktop",
+  "productName": "学习通桌面端",
+  "version": "1.0.0",
+  "description": "超星学习通双模一体桌面客户端（本地引擎 + 远程多用户服务器 · Windows 11 Fluent UI）",
+  "author": "xuexitongScript",
+  "private": true,
+  "type": "module",
+  "main": "electron/main.mjs",
+  "scripts": {
+    "sync-engine": "node scripts/sync-engine.mjs",
+    "gen-icons": "node scripts/generate-icons.mjs",
+    "prepare-assets": "node scripts/sync-engine.mjs && node scripts/generate-icons.mjs",
+    "dev:vite": "vite --host 127.0.0.1 --port 5179 --strictPort",
+    "dev": "node scripts/sync-engine.mjs && node scripts/generate-icons.mjs && node scripts/dev-runner.mjs",
+    "typecheck": "tsc --noEmit",
+    "build:ui": "vite build",
+    "build": "node scripts/sync-engine.mjs && node scripts/generate-icons.mjs && tsc --noEmit && vite build",
+    "build:win": "pnpm run build && electron-builder --win --x64 --config electron-builder.yml",
+    "build:win:dir": "pnpm run build && electron-builder --win --x64 --dir --config electron-builder.yml"
+  },
+  "dependencies": {
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.7",
+    "@types/react": "^19.1.4",
+    "@types/react-dom": "^19.1.4",
+    "@vitejs/plugin-react": "^4.5.0",
+    "electron": "^36.3.1",
+    "electron-builder": "^26.0.12",
+    "tailwindcss": "^4.1.7",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}

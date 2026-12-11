@@ -1,0 +1,410 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+  --fl-mica: #f3f3f3;
+  --fl-canvas: #f9f9f9;
+  --fl-card: #ffffff;
+  --fl-card-subtle: #fbfbfb;
+  --fl-card-hover: #f5f5f5;
+  --fl-control: #ffffff;
+  --fl-control-hover: #f6f6f6;
+  --fl-control-active: #efefef;
+  --fl-subtle-hover: rgba(0, 0, 0, 0.037);
+  --fl-subtle-active: rgba(0, 0, 0, 0.058);
+  --fl-border: rgba(0, 0, 0, 0.075);
+  --fl-border-strong: rgba(0, 0, 0, 0.14);
+  --fl-border-input-bottom: rgba(0, 0, 0, 0.42);
+  --fl-text: #1a1a1a;
+  --fl-text-secondary: #5c5c5c;
+  --fl-text-tertiary: #7a7a7a;
+  --fl-accent: #0067c0;
+  --fl-accent-hover: #1975c5;
+  --fl-accent-active: #3183ca;
+  --fl-accent-soft: rgba(0, 103, 192, 0.09);
+  --fl-accent-text: #005fb8;
+  --fl-on-accent: #ffffff;
+  --fl-ok: #0f7b0f;
+  --fl-ok-soft: #dff6dd;
+  --fl-warn: #9d5d00;
+  --fl-warn-soft: #fff4ce;
+  --fl-err: #c42b1c;
+  --fl-err-soft: #fde7e9;
+  --fl-info: #005fb8;
+  --fl-info-soft: #e5f1fb;
+  --fl-neutral-soft: rgba(0, 0, 0, 0.055);
+  --fl-log-bg: #fafafa;
+  --fl-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.035);
+  --fl-shadow-flyout: 0 8px 24px rgba(0, 0, 0, 0.12), 0 1px 3px rgba(0, 0, 0, 0.06);
+  --fl-overlay: rgba(0, 0, 0, 0.28);
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --fl-mica: #202020;
+  --fl-canvas: #272727;
+  --fl-card: #2d2d2d;
+  --fl-card-subtle: #2a2a2a;
+  --fl-card-hover: #333333;
+  --fl-control: rgba(255, 255, 255, 0.06);
+  --fl-control-hover: rgba(255, 255, 255, 0.088);
+  --fl-control-active: rgba(255, 255, 255, 0.045);
+  --fl-subtle-hover: rgba(255, 255, 255, 0.055);
+  --fl-subtle-active: rgba(255, 255, 255, 0.082);
+  --fl-border: rgba(255, 255, 255, 0.075);
+  --fl-border-strong: rgba(255, 255, 255, 0.14);
+  --fl-border-input-bottom: rgba(255, 255, 255, 0.45);
+  --fl-text: #f3f3f3;
+  --fl-text-secondary: #b8b8b8;
+  --fl-text-tertiary: #8d8d8d;
+  --fl-accent: #4cc2ff;
+  --fl-accent-hover: #60cdff;
+  --fl-accent-active: #38b2f0;
+  --fl-accent-soft: rgba(76, 194, 255, 0.14);
+  --fl-accent-text: #60cdff;
+  --fl-on-accent: #001a2c;
+  --fl-ok: #6ccb5f;
+  --fl-ok-soft: rgba(108, 203, 95, 0.14);
+  --fl-warn: #fce100;
+  --fl-warn-soft: rgba(252, 225, 0, 0.13);
+  --fl-err: #ff99a4;
+  --fl-err-soft: rgba(255, 153, 164, 0.14);
+  --fl-info: #60cdff;
+  --fl-info-soft: rgba(96, 205, 255, 0.14);
+  --fl-neutral-soft: rgba(255, 255, 255, 0.08);
+  --fl-log-bg: #1e1e1e;
+  --fl-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.22);
+  --fl-shadow-flyout: 0 12px 32px rgba(0, 0, 0, 0.48), 0 1px 3px rgba(0, 0, 0, 0.3);
+  --fl-overlay: rgba(0, 0, 0, 0.52);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--fl-mica);
+  color: var(--fl-text);
+  font-family: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  font-size: 13.5px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+}
+
+.selectable {
+  user-select: text;
+}
+
+.app-drag {
+  -webkit-app-region: drag;
+}
+
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+.fl-card {
+  background: var(--fl-card);
+  border: 1px solid var(--fl-border);
+  border-radius: 8px;
+  box-shadow: var(--fl-shadow-card);
+}
+
+.fl-flyout {
+  background: var(--fl-card);
+  border: 1px solid var(--fl-border-strong);
+  border-radius: 10px;
+  box-shadow: var(--fl-shadow-flyout);
+}
+
+.fl-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 5px;
+  font-size: 13px;
+  font-weight: 500;
+  border: 1px solid var(--fl-border-strong);
+  background: var(--fl-control);
+  color: var(--fl-text);
+  cursor: pointer;
+  transition: background-color 110ms ease, border-color 110ms ease, opacity 110ms ease;
+  white-space: nowrap;
+}
+
+.fl-btn:hover:not(:disabled) {
+  background: var(--fl-control-hover);
+}
+
+.fl-btn:active:not(:disabled) {
+  background: var(--fl-control-active);
+}
+
+.fl-btn:disabled {
+  opacity: 0.46;
+  cursor: not-allowed;
+}
+
+.fl-btn-sm {
+  height: 27px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+
+.fl-btn-primary {
+  background: var(--fl-accent);
+  border-color: transparent;
+  color: var(--fl-on-accent);
+}
+
+.fl-btn-primary:hover:not(:disabled) {
+  background: var(--fl-accent-hover);
+}
+
+.fl-btn-primary:active:not(:disabled) {
+  background: var(--fl-accent-active);
+}
+
+.fl-btn-danger {
+  background: var(--fl-err-soft);
+  border-color: transparent;
+  color: var(--fl-err);
+}
+
+.fl-btn-danger:hover:not(:disabled) {
+  filter: brightness(0.95);
+}
+
+.fl-btn-subtle {
+  background: transparent;
+  border-color: transparent;
+  color: var(--fl-text);
+}
+
+.fl-btn-subtle:hover:not(:disabled) {
+  background: var(--fl-subtle-hover);
+}
+
+.fl-input,
+.fl-select,
+.fl-textarea {
+  width: 100%;
+  background: var(--fl-control);
+  color: var(--fl-text);
+  border: 1px solid var(--fl-border-strong);
+  border-bottom-color: var(--fl-border-input-bottom);
+  border-radius: 5px;
+  font-size: 13px;
+  font-family: inherit;
+  transition: border-color 120ms ease, background-color 120ms ease;
+  outline: none;
+  user-select: text;
+}
+
+.fl-input,
+.fl-select {
+  height: 32px;
+  padding: 0 10px;
+}
+
+.fl-textarea {
+  padding: 8px 10px;
+  resize: vertical;
+}
+
+.fl-input:focus,
+.fl-select:focus,
+.fl-textarea:focus {
+  border-color: var(--fl-accent);
+  box-shadow: inset 0 -1px 0 0 var(--fl-accent);
+}
+
+.fl-select option {
+  background: var(--fl-card);
+  color: var(--fl-text);
+}
+
+.fl-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  background: var(--fl-neutral-soft);
+  color: var(--fl-text-secondary);
+}
+
+.fl-badge-ok {
+  background: var(--fl-ok-soft);
+  color: var(--fl-ok);
+}
+
+.fl-badge-warn {
+  background: var(--fl-warn-soft);
+  color: var(--fl-warn);
+}
+
+.fl-badge-err {
+  background: var(--fl-err-soft);
+  color: var(--fl-err);
+}
+
+.fl-badge-info {
+  background: var(--fl-info-soft);
+  color: var(--fl-info);
+}
+
+.fl-progress {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--fl-neutral-soft);
+  overflow: hidden;
+}
+
+.fl-progress-bar {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--fl-accent);
+  transition: width 280ms ease;
+}
+
+.fl-nav-item {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 36px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fl-text);
+  font-size: 13px;
+  font-weight: 400;
+  cursor: pointer;
+  transition: background-color 110ms ease;
+  text-align: left;
+}
+
+.fl-nav-item:hover {
+  background: var(--fl-subtle-hover);
+}
+
+.fl-nav-item.active {
+  background: var(--fl-subtle-active);
+  font-weight: 600;
+}
+
+.fl-nav-item.active::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  top: 9px;
+  bottom: 9px;
+  width: 3px;
+  border-radius: 999px;
+  background: var(--fl-accent);
+}
+
+.fl-switch {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 38px;
+  height: 20px;
+  border-radius: 999px;
+  border: 1px solid var(--fl-border-input-bottom);
+  background: transparent;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease;
+  flex-shrink: 0;
+}
+
+.fl-switch::after {
+  content: "";
+  position: absolute;
+  left: 3px;
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: var(--fl-text-secondary);
+  transition: transform 140ms ease, background-color 140ms ease;
+}
+
+.fl-switch[data-checked="true"] {
+  background: var(--fl-accent);
+  border-color: var(--fl-accent);
+}
+
+.fl-switch[data-checked="true"]::after {
+  transform: translateX(18px);
+  background: var(--fl-on-accent);
+}
+
+.fl-switch:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Fluent slim scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(128, 128, 128, 0.28);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 128, 128, 0.5);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+.fl-win-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 46px;
+  height: 40px;
+  border: 0;
+  background: transparent;
+  color: var(--fl-text);
+  cursor: pointer;
+  transition: background-color 100ms ease, color 100ms ease;
+}
+
+.fl-win-btn:hover {
+  background: var(--fl-subtle-active);
+}
+
+.fl-win-btn-close:hover {
+  background: #c42b1c;
+  color: #ffffff;
+}
