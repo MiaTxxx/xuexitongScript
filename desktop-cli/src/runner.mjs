@@ -562,7 +562,7 @@ export class CourseSessionRunner {
                 autoCompleteDocAudio: this.config.autoCompleteDocAudio !== false,
                 docStepMs: this.docStepMs,
                 autoSubmit: this.config.deepseek.autoSubmit,
-                confirmSubjective: this.config.deepseek.confirmSubjective !== false,
+                confirmSubjective: this.config.deepseek.confirmSubjective === true,
                 osMuted: this.config.mode !== 'exam',
                 examBatchSize: this.examBatchSize,
                 examSolvedSignatures: this.config.mode === 'exam' ? Array.from(this._examSolvedSignatures) : [],
@@ -1389,6 +1389,36 @@ export class CourseSessionRunner {
             ).catch(() => {});
         }
         return this.config.autoCompleteDocAudio;
+    }
+
+    async setAutoAdvanceNoVideo(flag) {
+        this.config.autoAdvanceNoVideo = Boolean(flag);
+        if (this.browser?.pageCdp && !this.browser.pageCdp.closed) {
+            await this.browser.pageCdp.evaluate(
+                `window.__xxtDesktopAgent && window.__xxtDesktopAgent.setAutoAdvanceNoVideo(${Boolean(flag)})`,
+            ).catch(() => {});
+        }
+        return this.config.autoAdvanceNoVideo;
+    }
+
+    async setAutoSubmit(flag) {
+        this.config.deepseek.autoSubmit = Boolean(flag);
+        if (this.browser?.pageCdp && !this.browser.pageCdp.closed) {
+            await this.browser.pageCdp.evaluate(
+                `window.__xxtDesktopAgent && window.__xxtDesktopAgent.setAutoSubmit(${Boolean(flag)})`,
+            ).catch(() => {});
+        }
+        return this.config.deepseek.autoSubmit;
+    }
+
+    async setConfirmSubjective(flag) {
+        this.config.deepseek.confirmSubjective = Boolean(flag);
+        if (this.browser?.pageCdp && !this.browser.pageCdp.closed) {
+            await this.browser.pageCdp.evaluate(
+                `window.__xxtDesktopAgent && window.__xxtDesktopAgent.setConfirmSubjective(${Boolean(flag)})`,
+            ).catch(() => {});
+        }
+        return this.config.deepseek.confirmSubjective;
     }
 
     async _captureQuizQuestionImages(questions) {

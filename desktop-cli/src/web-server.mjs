@@ -558,7 +558,7 @@ function webSafeConfigView(config, actorUser, targetPrefs, concurrency) {
         autoAdvanceNoVideo: targetPrefs.autoAdvanceNoVideo,
         autoCompleteDocAudio: targetPrefs.autoCompleteDocAudio !== false,
         autoSubmit: targetPrefs.autoSubmit,
-        confirmSubjective: targetPrefs.confirmSubjective !== false,
+        confirmSubjective: targetPrefs.confirmSubjective === true,
         lastCourseUrl: targetPrefs.lastCourseUrl,
         lastCourseName: targetPrefs.lastCourseName,
         concurrency,
@@ -566,7 +566,7 @@ function webSafeConfigView(config, actorUser, targetPrefs, concurrency) {
             configured: Boolean(config.deepseek?.apiKey),
             model: config.deepseek?.model || '',
             autoSubmit: targetPrefs.autoSubmit,
-            confirmSubjective: targetPrefs.confirmSubjective !== false,
+            confirmSubjective: targetPrefs.confirmSubjective === true,
         },
     };
     if (isAdmin) {
@@ -952,7 +952,7 @@ function webBuildHtml() {
         </div>
         <div class="row" style="margin:12px 0">
           <label class="check"><input id="cfgAutoSubmit" type="checkbox" /> 客观题测验自动提交（关闭则所有测验提交前弹窗确认）</label>
-          <label class="check"><input id="cfgConfirmSubj" type="checkbox" /> 含填空/简答题时提交前弹窗确认（推荐开启，关闭则全自动直交）</label>
+          <label class="check"><input id="cfgConfirmSubj" type="checkbox" /> 含填空/简答题时提交前弹窗人工确认（默认关闭：AI 填完即自动提交）</label>
           <label class="check"><input id="cfgDocAudio" type="checkbox" /> 自动完成 PPT/PDF 文档与音频任务点（模拟人类翻页与静音播放）</label>
           <label class="check"><input id="cfgAutoAdv" type="checkbox" /> 无视频小节自动跳节</label>
         </div>
@@ -1229,6 +1229,7 @@ function switchTab(name){
     $('tab-' + t).classList.toggle('hidden', t !== name);
   }
   document.querySelectorAll('.tab').forEach((b)=>b.classList.toggle('active', b.dataset.tab === name));
+  if (name === 'settings') { settingsHydrated = false; if (state) renderState(state); }
   if (name === 'admin') { loadAdminUsers(); loadSystemHealth(); }
   if (name === 'courses') loadMyQueue();
   if (name === 'ledger') loadLedger();
@@ -1411,7 +1412,7 @@ function renderState(s){
     const effRate = cfg.mode === 'full' ? cfg.fullModePlaybackRate : cfg.playbackRate;
     $('cfgSpeed').value = String(effRate || 2);
     $('cfgAutoSubmit').checked = cfg.autoSubmit !== false;
-    $('cfgConfirmSubj').checked = cfg.confirmSubjective !== false;
+    $('cfgConfirmSubj').checked = cfg.confirmSubjective === true;
     $('cfgDocAudio').checked = cfg.autoCompleteDocAudio !== false;
     $('cfgAutoAdv').checked = Boolean(cfg.autoAdvanceNoVideo);
     if (isAdmin) {
@@ -2618,7 +2619,7 @@ export async function startWebServer(config, options = {}) {
         deepseek: {
             ...config.deepseek,
             autoSubmit: rt.prefs.autoSubmit,
-            confirmSubjective: rt.prefs.confirmSubjective !== false,
+            confirmSubjective: rt.prefs.confirmSubjective === true,
         },
     });
 
@@ -4022,6 +4023,15 @@ export async function startWebServer(config, options = {}) {
                     }
                     if (typeof body.autoCompleteDocAudio === 'boolean') {
                         await rt.activeRunner.setAutoCompleteDocAudio(rt.prefs.autoCompleteDocAudio !== false).catch(() => {});
+                    }
+                    if (typeof body.autoAdvanceNoVideo === 'boolean') {
+                        await rt.activeRunner.setAutoAdvanceNoVideo(Boolean(rt.prefs.autoAdvanceNoVideo)).catch(() => {});
+                    }
+                    if (typeof body.autoSubmit === 'boolean') {
+                        await rt.activeRunner.setAutoSubmit(rt.prefs.autoSubmit !== false).catch(() => {});
+                    }
+                    if (typeof body.confirmSubjective === 'boolean') {
+                        await rt.activeRunner.setConfirmSubjective(rt.prefs.confirmSubjective === true).catch(() => {});
                     }
                 }
                 scheduleUserBroadcast(rt);

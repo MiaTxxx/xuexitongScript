@@ -17,7 +17,7 @@ export const DEFAULT_CONFIG = {
         baseUrl: 'https://api.r4.codes/v1',
         model: 'deepseek-v4.1-flash',
         autoSubmit: true,
-        confirmSubjective: true,
+        confirmSubjective: false, // 默认含填空/简答题也由 AI 填完后全自动提交（可在控制台参数设置里改回人工确认）
         enableThinking: true,
         visionQuiz: 'auto', // 'auto' | 'always' | 'off'
         quizAccuracyMode: 'high', // 'high' | 'standard'
@@ -165,7 +165,7 @@ export function loadUserPrefs(userId, fallbackConfig = DEFAULT_CONFIG) {
         autoAdvanceNoVideo: Boolean(fallbackConfig?.autoAdvanceNoVideo),
         autoCompleteDocAudio: true,
         autoSubmit: fallbackConfig?.deepseek?.autoSubmit !== false,
-        confirmSubjective: fallbackConfig?.deepseek?.confirmSubjective !== false,
+        confirmSubjective: fallbackConfig?.deepseek?.confirmSubjective === true,
         lastCourseUrl: '',
         lastCourseName: '',
     };
@@ -199,7 +199,7 @@ export function saveUserPrefs(userId, prefs) {
         autoAdvanceNoVideo: Boolean(prefs?.autoAdvanceNoVideo),
         autoCompleteDocAudio: prefs?.autoCompleteDocAudio !== false,
         autoSubmit: prefs?.autoSubmit !== false,
-        confirmSubjective: prefs?.confirmSubjective !== false,
+        confirmSubjective: prefs?.confirmSubjective === true,
         lastCourseUrl: typeof prefs?.lastCourseUrl === 'string' ? prefs.lastCourseUrl : '',
         lastCourseName: typeof prefs?.lastCourseName === 'string' ? prefs.lastCourseName : '',
     };
@@ -232,7 +232,7 @@ function mergeConfig(raw) {
                 ? deepseek.model.trim()
                 : DEFAULT_CONFIG.deepseek.model,
             autoSubmit: deepseek.autoSubmit !== false,
-            confirmSubjective: deepseek.confirmSubjective !== false,
+            confirmSubjective: deepseek.confirmSubjective === true,
             enableThinking: deepseek.enableThinking !== false,
             visionQuiz: ['auto', 'always', 'off'].includes(deepseek.visionQuiz) ? deepseek.visionQuiz : 'auto',
             quizAccuracyMode: ['high', 'standard'].includes(deepseek.quizAccuracyMode) ? deepseek.quizAccuracyMode : 'high',

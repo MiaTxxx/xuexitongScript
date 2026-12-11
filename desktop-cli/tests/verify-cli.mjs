@@ -3204,6 +3204,503 @@ async function testUnavailableQuizAutoSkipE2E() {
     }
 }
 
+async function testEmptyAndUnknownQuizDeadEndsE2E() {
+    console.log('[TEST 16] 回归测试：空页签小节测验(暂无内容) -> 无成绩已完成测验(isPassed) -> 未知文案无提交按钮测验(静止兜底) -> 视频起播...');
+    const server = createServer((req, res) => {
+        const url = new URL(req.url, 'http://127.0.0.1');
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        if (url.pathname === '/work/hidden-score-done') {
+            res.end(`<!doctype html><html><body>
+                <div>您已完成作答，教师设置了暂不公布成绩</div>
+            </body></html>`);
+            return;
+        }
+        if (url.pathname === '/work/unknown-deadend') {
+            res.end(`<!doctype html><html><body>
+                <div class="notice">本测验模块升级维护中，请联系任课教师</div>
+            </body></html>`);
+            return;
+        }
+        if (url.pathname === '/knowledge/cards') {
+            const unit = url.searchParams.get('unit') || '1';
+            const num = url.searchParams.get('num') || '0';
+            if (unit === '1' && num === '1') {
+                // 精准复现 4.2 三相桥式全控整流电路 -> 小节测验：mArg.attachments 为 [] 且页面仅显示“暂无内容”
+                res.end(`<!doctype html><html><body>
+                    <div class="empty">暂无内容</div>
+                    <script>window.mArg = { attachments: [], defaults: { courseid: '253501008' } };</script>
+                </body></html>`);
+                return;
+            }
+            if (unit === '2') {
+                // 无成绩展示、目录未标绿勾但 mArg.isPassed=true 且无提交按钮
+                res.end(`<!doctype html><html><body>
+                    <div class="ans-attach-ct ans-job-finished">
+                        <iframe src="/work/hidden-score-done" width="600" height="200"></iframe>
+                    </div>
+                    <script>window.mArg = { attachments: [{ type: 'workid', job: true, isPassed: true }] };</script>
+                </body></html>`);
+                return;
+            }
+            if (unit === '3') {
+                // 未知文案、无提交按钮的死胡同测验框架（验证结构化静止兜底）
+                res.end(`<!doctype html><html><body>
+                    <div class="ans-attach-ct">
+                        <iframe src="/work/unknown-deadend" width="600" height="200"></iframe>
+                    </div>
+                    <script>window.mArg = { attachments: [{ type: 'workid', job: true, isPassed: false }] };</script>
+                </body></html>`);
+                return;
+            }
+            res.end(`<!doctype html><html><body>
+                <div class="ans-attach-ct">
+                    <video id="video_html5_api" src="u4.mp4" width="320" height="180"></video>
+                </div>
+                <script>
+                    window.mArg = { attachments: [{ type: 'video', job: true, isPassed: false }] };
+                    const v = document.getElementById('video_html5_api');
+                    Object.defineProperty(v, 'readyState', { get: () => 4 });
+                    Object.defineProperty(v, 'duration', { get: () => 240 });
+                    v.play = function () { window.top.__deadEndChainPlayed = true; return Promise.resolve(); };
+                </script>
+            </body></html>`);
+            return;
+        }
+        res.end(`<!doctype html><html><body>
+            <ul class="prev_ul" id="tabs">
+                <li class="c1" id="tab1" title="课程视频+PPT">1课程视频+PPT</li>
+                <li class="active" id="tab2" title="小节测验">2小节测验</li>
+            </ul>
+            <div id="coursetree">
+                <ul><li>
+                    <div class="posCatalog_select posCatalog_active" id="u1">
+                        <span class="posCatalog_name" title="4.2 三相桥式全控整流电路">4.2 三相桥式全控整流电路</span>
+                        <span class="catalog_points_yi">1</span>
+                    </div>
+                    <div class="posCatalog_select" id="u2">
+                        <span class="posCatalog_name" title="5.1 隐藏成绩测验">5.1 隐藏成绩测验</span>
+                        <span class="catalog_points_yi">1</span>
+                    </div>
+                    <div class="posCatalog_select" id="u3">
+                        <span class="posCatalog_name" title="5.2 未知维护测验">5.2 未知维护测验</span>
+                        <span class="catalog_points_yi">1</span>
+                    </div>
+                    <div class="posCatalog_select" id="u4">
+                        <span class="posCatalog_name" title="5.3 正常视频">5.3 正常视频</span>
+                    </div>
+                </li></ul>
+            </div>
+            <iframe id="cardsFrame" src="/knowledge/cards?unit=1&num=1" width="700" height="360"></iframe>
+            <button id="prevNextFocusNext" onclick="handleNext()">下一节</button>
+            <div id="softTip" class="maskDiv jobFinishTip" style="display:none">
+                <div>当前章节还有任务点未完成，是否去完成？</div>
+                <a class="nextChapter" onclick="confirmSoftNext()">下一节</a>
+            </div>
+            <script>
+                window.__curUnit = 1;
+                function handleNext() {
+                    if (window.__curUnit === 1 || window.__curUnit === 2 || window.__curUnit === 3) {
+                        document.getElementById('softTip').style.display = 'block';
+                    }
+                }
+                function confirmSoftNext() {
+                    document.getElementById('softTip').style.display = 'none';
+                    const prev = window.__curUnit;
+                    const next = prev + 1;
+                    window.__curUnit = next;
+                    document.getElementById('u' + prev).classList.remove('posCatalog_active');
+                    document.getElementById('u' + next).classList.add('posCatalog_active');
+                    if (next === 2) {
+                        document.getElementById('tabs').innerHTML = '<li class="active" title="章节测验">章节测验</li>';
+                        document.getElementById('cardsFrame').setAttribute('src', '/knowledge/cards?unit=2&num=1');
+                    } else if (next === 3) {
+                        document.getElementById('tabs').innerHTML = '<li class="active" title="小节测验">小节测验</li>';
+                        document.getElementById('cardsFrame').setAttribute('src', '/knowledge/cards?unit=3&num=1');
+                    } else if (next === 4) {
+                        document.getElementById('tabs').innerHTML = '<li class="active" title="视频">视频</li>';
+                        document.getElementById('cardsFrame').setAttribute('src', '/knowledge/cards?unit=4&num=0');
+                    }
+                }
+            </script>
+        </body></html>`);
+    });
+
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const port = server.address().port;
+    const browser = new ManagedBrowser({ headless: true });
+    const logs = [];
+    const startedAt = Date.now();
+    try {
+        await browser.launch();
+        await browser.navigate(`http://127.0.0.1:${port}/mycourse/studentstudy`, 10000);
+        await browser.pageCdp.send('Runtime.addBinding', { name: '__xxtHostSend' });
+        browser.pageCdp.on('Runtime.bindingCalled', (params) => {
+            if (params.name !== '__xxtHostSend') return;
+            const msg = JSON.parse(params.payload);
+            if (msg.type === 'log') logs.push(msg.message);
+        });
+
+        await browser.pageCdp.evaluate(
+            buildPageAgentScript({ mode: 'full', playbackRate: 2.0, autoSubmit: true, autoAdvanceNoVideo: false }),
+            { returnByValue: false },
+        );
+
+        let played4 = false;
+        for (let i = 0; i < 120; i++) {
+            await new Promise((r) => setTimeout(r, 350));
+            const ok = await browser.pageCdp.evaluate('Boolean(window.__deadEndChainPlayed)').catch(() => false);
+            if (ok) {
+                played4 = true;
+                break;
+            }
+        }
+        const elapsedMs = Date.now() - startedAt;
+        assert.equal(played4, true, `空测验页/隐藏成绩已完成测验/未知死胡同测验应全部自动穿过并起播视频（logs: ${logs.join(' | ')}）`);
+        assert.ok(logs.some((l) => l.includes('空白页（暂无内容）') && l.includes('自动进入下一节')), '4.2 空小节测验页应识别为空白页直接跳过，无需等 120 秒');
+        assert.ok(logs.some((l) => l.includes('当前章节测验已完成，自动进入下一节')), '5.1 隐藏成绩但 isPassed=true 的测验应自动识别为已完成');
+        assert.ok(logs.some((l) => l.includes('无可提交按钮') && l.includes('升级维护中') && l.includes('自动跳过')), '5.2 未知文案无提交按钮框架应通过结构化静止兜底自动跳过并打印页面提示');
+        assert.equal(logs.some((l) => l.includes('等待 120 秒未找到测验')), false, '绝不应再出现 120 秒找不到提交按钮导致停止');
+        assert.ok(elapsedMs < 35000, `全链路应在 35 秒内完成（实际 ${elapsedMs}ms）`);
+        console.log(`  [OK] 空白小节测验 + 隐藏成绩已完成测验 + 未知文案静止兜底 全链路通过（耗时 ${elapsedMs}ms）`);
+    } finally {
+        await browser.close();
+        server.close();
+    }
+}
+
+async function testMixedSingleTabPassedVideoDocQuizE2E() {
+    console.log('[TEST 17] 回归测试：单页签混合页（已完成视频绝不重播 -> 同页签 PPT 滚屏完成 -> 同页签测验作答提交 -> 下一节视频起播）...');
+    const server = createServer((req, res) => {
+        const url = new URL(req.url, 'http://127.0.0.1');
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        if (url.pathname === '/screen/file') {
+            res.end(`<!doctype html><html><body style="margin:0;padding:0">
+                <div class="fileBox" style="height:1400px;background:linear-gradient(#fff,#eee)">PPT Page 1..3</div>
+                <script>
+                    window.addEventListener('scroll', () => {
+                        const se = document.scrollingElement;
+                        if (se && se.scrollTop + se.clientHeight >= se.scrollHeight - 20) {
+                            window.top.__mixedDocScrolled = true;
+                            window.parent.parent.document.getElementById('pdfCard')?.classList.add('ans-job-finished');
+                        }
+                    });
+                </script>
+            </body></html>`);
+            return;
+        }
+        if (url.pathname === '/ananas/modules/pdf/index.html') {
+            res.end(`<!doctype html><html><body style="margin:0">
+                <iframe src="/screen/file" width="560" height="320"></iframe>
+            </body></html>`);
+            return;
+        }
+        if (url.pathname === '/ananas/modules/work/index.html') {
+            res.end(`<!doctype html><html><body>
+                <div class="TiMu singleQuesId">
+                    <div class="Zy_TItle">1 【单选题】降压斩波电路属于哪种变换？</div>
+                    <ul>
+                        <li onclick="this.classList.add('check_answer')"><span>A</span> DC/DC</li>
+                        <li onclick="this.classList.add('check_answer')"><span>B</span> AC/DC</li>
+                    </ul>
+                </div>
+                <button id="submitBtn" onclick="doSubmit()">提交</button>
+                <script>
+                    function doSubmit() {
+                        window.top.__mixedQuizSubmitted = true;
+                        document.body.innerHTML = '<div>章节测验 已完成 本次成绩 100 分 我的答案：A</div>';
+                        window.parent.document.getElementById('workCard')?.classList.add('ans-job-finished');
+                    }
+                </script>
+            </body></html>`);
+            return;
+        }
+        if (url.pathname === '/knowledge/cards') {
+            const unit = url.searchParams.get('unit') || '1';
+            if (unit === '1') {
+                res.end(`<!doctype html><html><body>
+                    <div class="ans-attach-ct videoContainer ans-job-finished" id="vidCard">
+                        <video id="video_html5_api" src="passed.mp4" width="320" height="180"></video>
+                    </div>
+                    <div class="ans-attach-ct" id="pdfCard">
+                        <iframe src="/ananas/modules/pdf/index.html" width="600" height="340"></iframe>
+                    </div>
+                    <div class="ans-attach-ct" id="workCard">
+                        <iframe src="/ananas/modules/work/index.html" width="600" height="240"></iframe>
+                    </div>
+                    <script>
+                        window.mArg = {
+                            attachments: [
+                                { type: 'video', job: true, isPassed: true },
+                                { type: 'document', job: true, isPassed: false },
+                                { type: 'workid', job: true, isPassed: false },
+                            ],
+                        };
+                        const v = document.getElementById('video_html5_api');
+                        Object.defineProperty(v, 'readyState', { get: () => 4 });
+                        Object.defineProperty(v, 'duration', { get: () => 3119 });
+                        v.play = function () {
+                            window.top.__replayedPassedVideo = true;
+                            return Promise.resolve();
+                        };
+                    </script>
+                </body></html>`);
+                return;
+            }
+            res.end(`<!doctype html><html><body>
+                <div class="ans-attach-ct">
+                    <video id="video_html5_api" src="unit2.mp4" width="320" height="180"></video>
+                </div>
+                <script>
+                    window.mArg = { attachments: [{ type: 'video', job: true, isPassed: false }] };
+                    const v = document.getElementById('video_html5_api');
+                    Object.defineProperty(v, 'readyState', { get: () => 4 });
+                    Object.defineProperty(v, 'duration', { get: () => 180 });
+                    v.play = function () {
+                        window.top.__mixedUnit2Played = true;
+                        return Promise.resolve();
+                    };
+                </script>
+            </body></html>`);
+            return;
+        }
+        res.end(`<!doctype html><html><body>
+            <ul class="prev_ul">
+                <li class="active" id="tabTitle" title="课程视频+PPT">1课程视频+PPT</li>
+            </ul>
+            <div id="coursetree">
+                <ul><li>
+                    <div class="posCatalog_select posCatalog_active" id="u1">
+                        <span class="posCatalog_name" title="3.3.1 降压斩波电路">3.3.1 降压斩波电路</span>
+                        <span class="catalog_points_yi">2</span>
+                    </div>
+                    <div class="posCatalog_select" id="u2">
+                        <span class="posCatalog_name" title="3.3.2 升压斩波电路">3.3.2 升压斩波电路</span>
+                    </div>
+                </li></ul>
+            </div>
+            <iframe id="cardsFrame" src="/knowledge/cards?unit=1" width="720" height="420"></iframe>
+            <button id="prevNextFocusNext" onclick="goNext()">下一节</button>
+            <script>
+                function goNext() {
+                    document.getElementById('u1').classList.remove('posCatalog_active');
+                    document.getElementById('u2').classList.add('posCatalog_active');
+                    document.getElementById('tabTitle').textContent = '1视频';
+                    document.getElementById('tabTitle').title = '视频';
+                    document.getElementById('cardsFrame').setAttribute('src', '/knowledge/cards?unit=2');
+                }
+            </script>
+        </body></html>`);
+    });
+
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const port = server.address().port;
+    const browser = new ManagedBrowser({ headless: true });
+    try {
+        await browser.launch();
+        await browser.navigate(`http://127.0.0.1:${port}/mycourse/studentstudy`, 10000);
+        await browser.pageCdp.send('Runtime.addBinding', { name: '__xxtHostSend' });
+        browser.pageCdp.on('Runtime.bindingCalled', (params) => {
+            if (params.name !== '__xxtHostSend') return;
+            const msg = JSON.parse(params.payload);
+            if (msg.type === 'askDeepSeek' && msg.requestId) {
+                browser.pageCdp.evaluate(
+                    `window.__xxtResolveHost(${JSON.stringify(msg.requestId)}, ${JSON.stringify({ answers: [{ id: 1, letters: ['A'] }], model: 'mock' })}, '')`,
+                    { returnByValue: false },
+                ).catch(() => {});
+            }
+        });
+
+        await browser.pageCdp.evaluate(
+            buildPageAgentScript({ mode: 'full', playbackRate: 2.0, autoSubmit: true, autoCompleteDocAudio: true, docStepMs: 120 }),
+            { returnByValue: false },
+        );
+
+        let unit2Played = false;
+        for (let i = 0; i < 80; i++) {
+            await new Promise((r) => setTimeout(r, 250));
+            const ok = await browser.pageCdp.evaluate('Boolean(window.__mixedUnit2Played)').catch(() => false);
+            if (ok) {
+                unit2Played = true;
+                break;
+            }
+        }
+        const replayed = await browser.pageCdp.evaluate('Boolean(window.__replayedPassedVideo)');
+        const docDone = await browser.pageCdp.evaluate('Boolean(window.__mixedDocScrolled)');
+        const quizDone = await browser.pageCdp.evaluate('Boolean(window.__mixedQuizSubmitted)');
+        assert.equal(replayed, false, '已通过视频（isPassed=true / ans-job-finished）绝不应被从头重播');
+        assert.equal(docDone, true, '同页签待完成 PPT 应自动滚屏触发完成');
+        assert.equal(quizDone, true, '同页签待完成测验应在 PPT 完成后自动作答并提交');
+        assert.equal(unit2Played, true, '单页签混合页全部任务清完后应自动进入下一节并起播视频');
+        console.log('  [OK] 单页签混合页（跳过已完成视频 + PPT滚屏完成 + 同页签测验提交 + 下一节视频起播）全链路通过');
+    } finally {
+        await browser.close();
+        server.close();
+    }
+}
+
+async function testCollapsedBlankUEditorAutoSubmitE2E() {
+    console.log('[TEST 18] 回归测试：学习通折叠填空题 UEditor(display:none .textDIV) + 懒加载 answerEditor textarea + 默认免人工确认直交...');
+    const server = createServer((req, res) => {
+        const url = new URL(req.url, 'http://127.0.0.1');
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        if (url.pathname === '/work/doHomeWorkNew') {
+            res.end(`<!doctype html><html><body>
+                <div>题量: 2</div>
+                <div class="singleQuesId" id="question101">
+                    <div class="TiMu newTiMu">
+                        <div class="Zy_TItle"><span class="newZy_TItle">【填空题】</span>交流侧接电网称为____逆变，接负载称为____逆变。</div>
+                        <ul class="Zy_ulTk">
+                            <div class="blankItemDiv">
+                                <span class="tiankong">第1空：</span>
+                                <div class="XztiHover1 blankItemInp">
+                                    <div id="inpDiv1011" class="InpDIV" style="min-height:24px"></div>
+                                    <div class="textDIV" style="display:none">
+                                        <div class="edui-default"><div class="edui-editor"><iframe id="ueditor_0" width="100%" height="57"></iframe></div></div>
+                                        <textarea id="answerEditor1011" name="answerEditor1011" style="display:none"></textarea>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="blankItemDiv">
+                                <span class="tiankong">第2空：</span>
+                                <div class="XztiHover1 blankItemInp">
+                                    <div id="inpDiv1012" class="InpDIV" style="min-height:24px"></div>
+                                    <div class="textDIV" style="display:none">
+                                        <div class="edui-default"><div class="edui-editor"><iframe id="ueditor_1" width="100%" height="57"></iframe></div></div>
+                                        <textarea id="answerEditor1012" name="answerEditor1012" style="display:none"></textarea>
+                                    </div>
+                                </div>
+                            </div>
+                        </ul>
+                    </div>
+                </div>
+                <div class="singleQuesId" id="question102">
+                    <div class="TiMu newTiMu">
+                        <div class="Zy_TItle"><span class="newZy_TItle">【填空题】</span>懒加载编辑器空位为____。</div>
+                        <ul class="Zy_ulTk">
+                            <div class="blankItemDiv">
+                                <span class="tiankong">第1空：</span>
+                                <div class="XztiHover1 blankItemInp">
+                                    <div id="inpDiv1021" class="InpDIV" style="min-height:24px"></div>
+                                    <div class="textDIV" style="display:none">
+                                        <textarea id="answerEditor1021" name="answerEditor1021" style="display:none"></textarea>
+                                    </div>
+                                </div>
+                            </div>
+                        </ul>
+                    </div>
+                </div>
+                <a class="btnSubmit" href="javascript:void(0)" onclick="doSubmit()"><span>提交</span></a>
+                <script>
+                    window.UE = { instants: {} };
+                    function makeInst(instName, key, iframeId, inpId) {
+                        let content = '';
+                        const iframe = document.getElementById(iframeId);
+                        const ta = document.getElementById(key);
+                        const inp = document.getElementById(inpId);
+                        const inst = {
+                            key,
+                            iframe,
+                            isReady: true,
+                            setContent(h) { content = h; if (iframe?.contentDocument?.body) iframe.contentDocument.body.innerHTML = h; },
+                            getContent() { return content; },
+                            sync() { ta.value = content; },
+                            fireEvent(ev) { if (ev === 'contentChange') inp.innerHTML = content; },
+                        };
+                        window.UE.instants[instName] = inst;
+                    }
+                    makeInst('ueditorInstant0', 'answerEditor1011', 'ueditor_0', 'inpDiv1011');
+                    makeInst('ueditorInstant1', 'answerEditor1012', 'ueditor_1', 'inpDiv1012');
+                    function doSubmit() {
+                        window.top.__collapsedBlankResult = {
+                            b1: document.getElementById('answerEditor1011').value,
+                            b2: document.getElementById('answerEditor1012').value,
+                            p1: document.getElementById('inpDiv1011').innerText.trim(),
+                            p2: document.getElementById('inpDiv1012').innerText.trim(),
+                            lazy: document.getElementById('answerEditor1021').value,
+                            lazyP: document.getElementById('inpDiv1021').innerText.trim(),
+                        };
+                        document.body.innerHTML = '<div>章节测验 已完成 待批阅</div>';
+                    }
+                </script>
+            </body></html>`);
+            return;
+        }
+        if (url.pathname === '/knowledge/cards') {
+            res.end(`<!doctype html><html><body>
+                <div class="ans-attach-ct" id="workCard">
+                    <iframe src="/work/doHomeWorkNew" width="700" height="420"></iframe>
+                </div>
+                <script>window.mArg = { attachments: [{ type: 'workid', job: true, isPassed: false }] };</script>
+            </body></html>`);
+            return;
+        }
+        res.end(`<!doctype html><html><body>
+            <ul class="prev_ul"><li class="active" title="小节测验">1小节测验</li></ul>
+            <div id="coursetree"><ul><li>
+                <div class="posCatalog_select posCatalog_active"><span class="posCatalog_name" title="5.2 测验">5.2 测验</span></div>
+            </li></ul></div>
+            <iframe id="cardsFrame" src="/knowledge/cards?num=1" width="760" height="460"></iframe>
+        </body></html>`);
+    });
+
+    await new Promise((r) => server.listen(0, '127.0.0.1', r));
+    const port = server.address().port;
+    const browser = new ManagedBrowser({ headless: true });
+    let askedConfirm = false;
+    let askedQuestions = null;
+    try {
+        await browser.launch();
+        await browser.navigate(`http://127.0.0.1:${port}/mycourse/studentstudy`, 10000);
+        await browser.pageCdp.send('Runtime.addBinding', { name: '__xxtHostSend' });
+        browser.pageCdp.on('Runtime.bindingCalled', (params) => {
+            if (params.name !== '__xxtHostSend') return;
+            const msg = JSON.parse(params.payload);
+            if (msg.type === 'confirmQuizSubmit') {
+                askedConfirm = true;
+            }
+            if (msg.type === 'askDeepSeek' && msg.requestId) {
+                askedQuestions = msg.questions;
+                browser.pageCdp.evaluate(
+                    `window.__xxtResolveHost(${JSON.stringify(msg.requestId)}, ${JSON.stringify({
+                        model: 'mock',
+                        answers: [
+                            { id: 1, blanks: ['有源', '无源'] },
+                            { id: 2, blanks: ['电压型'] },
+                        ],
+                    })}, '')`,
+                    { returnByValue: false },
+                ).catch(() => {});
+            }
+        });
+
+        // 故意不传 confirmSubjective，校验默认即免确认直交
+        await browser.pageCdp.evaluate(
+            buildPageAgentScript({ mode: 'full', playbackRate: 2.0, autoSubmit: true }),
+            { returnByValue: false },
+        );
+
+        let result = null;
+        for (let i = 0; i < 60; i++) {
+            await new Promise((r) => setTimeout(r, 250));
+            result = await browser.pageCdp.evaluate('window.__collapsedBlankResult || null').catch(() => null);
+            if (result) break;
+        }
+        assert.ok(result, '折叠在 display:none .textDIV 中的填空题应被完整识别、回填并直接提交');
+        assert.equal(askedQuestions?.length, 2, '应识别全部 2 道折叠填空题');
+        assert.equal(askedQuestions[0].blankCount, 2, '第 1 题应识别出 2 个折叠空位');
+        assert.equal(askedQuestions[1].blankCount, 1, '第 2 题懒加载 textarea 应识别出 1 个空位');
+        assert.equal(askedConfirm, false, '默认 confirmSubjective=false，填空题应免人工确认直接提交');
+        assert.ok(result.b1.includes('有源') && result.b2.includes('无源'), `UEditor textarea 应已同步写入（实际 ${JSON.stringify(result)}）`);
+        assert.equal(result.p1, '有源');
+        assert.equal(result.p2, '无源');
+        assert.ok(result.lazy.includes('电压型') && result.lazyP === '电压型', `懒加载 textarea 与预览框应同步写入（实际 ${JSON.stringify(result)}）`);
+        console.log('  [OK] 折叠填空题 UEditor(2空) + 懒加载 textarea(1空) + 默认免人工确认直交全链路通过');
+    } finally {
+        await browser.close();
+        server.close();
+    }
+}
+
 await testSyntaxAndUpstream();
 await testConhostUiAndDeepSeek();
 await testNativeQrViewer();
@@ -3219,4 +3716,7 @@ await testWebControlServer();
 await testBuiltExe();
 await testExamAssistE2E();
 await testUnavailableQuizAutoSkipE2E();
-console.log('\n全部 15 组测试全部通过！');
+await testEmptyAndUnknownQuizDeadEndsE2E();
+await testMixedSingleTabPassedVideoDocQuizE2E();
+await testCollapsedBlankUEditorAutoSubmitE2E();
+console.log('\n全部 18 组测试全部通过！');

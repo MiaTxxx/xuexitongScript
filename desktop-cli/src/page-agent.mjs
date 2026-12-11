@@ -6,7 +6,7 @@ export function buildPageAgentScript(options = {}) {
         autoCompleteDocAudio: options.autoCompleteDocAudio !== false,
         docStepMs: Number(options.docStepMs) || 1400,
         autoSubmit: options.autoSubmit !== false,
-        confirmSubjective: options.confirmSubjective !== false,
+        confirmSubjective: options.confirmSubjective === true,
         osMuted: Boolean(options.osMuted),
         examBatchSize: Math.max(1, Math.min(25, Number(options.examBatchSize) || 12)),
         examSolvedSignatures: Array.isArray(options.examSolvedSignatures)
@@ -270,41 +270,222 @@ export function buildPageAgentScript(options = {}) {
         return '';
     }
 
+    function getVisibleCardsFrame() {
+        return Array.from(document.querySelectorAll('iframe[src*="/knowledge/cards"]'))
+            .find((frame) => frame.getClientRects().length > 0) || null;
+    }
+
+    function quizContentDocuments() {
+        const cardsFrame = getVisibleCardsFrame();
+        if (!cardsFrame) return courseDocuments();
+        const docs = [];
+        const visited = new Set();
+        const walk = (doc, depth) => {
+            if (!doc || visited.has(doc) || depth > 5) return;
+            visited.add(doc);
+            docs.push(doc);
+            for (const frame of doc.querySelectorAll('iframe')) {
+                try {
+                    if (frame.contentDocument) walk(frame.contentDocument, depth + 1);
+                } catch {
+                    // ignore cross-origin frame
+                }
+            }
+        };
+        try {
+            if (cardsFrame.contentDocument) walk(cardsFrame.contentDocument, 0);
+        } catch {
+            // ignore cross-origin cardsFrame
+        }
+        return docs.length ? docs : courseDocuments();
+    }
+
+    function findQuizSubmitButton(doc) {
+        if (!doc) return null;
+        return findButton(doc, '提交')
+            || findButton(doc, '提交测验')
+            || findButton(doc, '提交作业')
+            || findButton(doc, '提交答卷');
+    }
+
+    function inspectQuizFrameReadiness() {
+        const cardsFrame = getVisibleCardsFrame();
+        const state = {
+            hasCardsFrame: Boolean(cardsFrame),
+            allAccessible: true,
+            allComplete: true,
+            hasWorkFrame: false,
+            hasLoadingHint: false,
+            signature: '',
+            previewText: '',
+        };
+        const sigParts = [];
+        const loadingRe = /(?:正在加载|努力加载|页面加载中|题目加载中|加载中\\s*[.。…]*$|^loading[.…]*$)/i;
+
+        const inspectDoc = (doc, depth) => {
+            if (!doc || depth > 5) return;
+            if (doc.readyState !== 'complete') {
+                state.allComplete = false;
+            }
+            const href = String(doc.location?.href || '');
+            if (depth === 0 && cardsFrame && (!href || href === 'about:blank')) {
+                state.allComplete = false;
+            }
+            const txt = clean(doc.body?.innerText || '');
+            sigParts.push(href.slice(0, 120) + '#' + txt.slice(0, 400));
+            if (txt) {
+                state.previewText = txt.slice(0, 60);
+            }
+            if (loadingRe.test(txt) && txt.length < 40) {
+                state.hasLoadingHint = true;
+            }
+            try {
+                const spinners = doc.querySelectorAll('.el-loading-mask, .loading, .loading-mask, .vjs-loading-spinner');
+                for (const sp of spinners) {
+                    if (visible(sp)) {
+                        state.hasLoadingHint = true;
+                        break;
+                    }
+                }
+            } catch {
+                // ignore
+            }
+            if (doc.querySelector('.questionLi, .TiMu, .singleQuesId, .question-card')) {
+                state.hasWorkFrame = true;
+            }
+            for (const fr of doc.querySelectorAll('iframe')) {
+                const rawSrc = String(fr.getAttribute('src') || '').trim();
+                const frId = String(fr.id || '');
+                if (/^ueditor_/i.test(frId) || /^javascript:/i.test(rawSrc)) continue;
+                if (!rawSrc && fr.getClientRects().length === 0) continue;
+                if (/\\/(work|dowork|quiz|test)\\b|work-do-home|doHomeWork/i.test(rawSrc)) {
+                    state.hasWorkFrame = true;
+                }
+                let childDoc = null;
+                try {
+                    childDoc = fr.contentDocument;
+                } catch {
+                    state.allAccessible = false;
+                    continue;
+                }
+                if (!childDoc) {
+                    if (rawSrc && rawSrc !== 'about:blank') state.allComplete = false;
+                    continue;
+                }
+                const childHref = String(childDoc.location?.href || '');
+                if (rawSrc && rawSrc !== 'about:blank' && (!childHref || childHref === 'about:blank')) {
+                    state.allComplete = false;
+                    continue;
+                }
+                if (childDoc.readyState !== 'complete') {
+                    state.allComplete = false;
+                }
+                inspectDoc(childDoc, depth + 1);
+            }
+        };
+
+        if (cardsFrame) {
+            try {
+                if (!cardsFrame.contentDocument) {
+                    state.allComplete = false;
+                } else {
+                    inspectDoc(cardsFrame.contentDocument, 0);
+                }
+            } catch {
+                state.allAccessible = false;
+            }
+        } else {
+            inspectDoc(document, 0);
+        }
+        state.signature = sigParts.join('||');
+        return state;
+    }
+
     function quizCompleted() {
-        const scoreShown = courseDocuments().some((doc) => {
+        const docs = quizContentDocuments();
+        const anySubmitBtn = docs.some((doc) => Boolean(findQuizSubmitButton(doc)));
+        const scoreShown = docs.some((doc) => {
             const text = clean(doc.body?.innerText);
             const hasGrade = /本次成绩\\s*\\d+(?:\\.\\d+)?\\s*分/.test(text);
             if (hasGrade && (/章节测验\\s*已完成/.test(text) || /我的答案\\s*[:：]/.test(text))) {
                 return true;
             }
-            // 兼容纯主观题/简答题交卷后显示“待批阅/已提交”且无“提交”按钮的场景
-            if (!findButton(doc, '提交') && /待批阅|待教师批阅|等待教师批阅|作业已提交|测验已提交/.test(text)) {
+            // 兼容纯主观题/简答题交卷后显示“待批阅/已提交”或隐藏成绩的已完成状态（且无“提交”按钮）
+            if (!findQuizSubmitButton(doc) && /待批阅|待教师批阅|等待教师批阅|作业已提交|测验已提交|章节测验\\s*已完成|已完成该测验|已完成测验|本次作业已完成/.test(text)) {
                 return true;
             }
             return false;
         });
         if (scoreShown) return true;
+
+        if (!anySubmitBtn) {
+            const cardsFrame = getVisibleCardsFrame();
+            if (cardsFrame) {
+                try {
+                    const cd = cardsFrame.contentDocument;
+                    const cw = cardsFrame.contentWindow;
+                    if (cd && cd.readyState === 'complete') {
+                        const atts = Array.isArray(cw?.mArg?.attachments) ? cw.mArg.attachments : [];
+                        const workAtts = atts.filter((a) => /^(workid|work)$/i.test(String(a?.type || '')));
+                        if (workAtts.length > 0 && workAtts.every((a) => Boolean(a?.isPassed))) {
+                            return true;
+                        }
+                        const workCards = Array.from(cd.querySelectorAll('.ans-attach-ct')).filter((card) =>
+                            Boolean(card.querySelector('iframe[src*="/work/"], iframe[src*="work-do-home"], iframe[src*="dowork"]')),
+                        );
+                        if (workCards.length > 0 && workCards.every((c) => c.classList.contains('ans-job-finished'))) {
+                            return true;
+                        }
+                    }
+                } catch {
+                    // ignore cross-origin
+                }
+            }
+        }
+
         const activeTabTitle = getActiveTabStepTitle();
         let isQuizStep = isChapterTestTitle(activeTabTitle);
         if (!activeTabTitle) {
-            const cardsFrame = Array.from(document.querySelectorAll('iframe[src*="/knowledge/cards"]'))
-                .find((frame) => frame.getClientRects().length > 0);
+            const cardsFrame = getVisibleCardsFrame();
             try {
                 isQuizStep = Boolean(cardsFrame && new URL(cardsFrame.getAttribute('src'), location.href).searchParams.get('num') === '1');
             } catch {
                 isQuizStep = false;
             }
         }
-        return Boolean(isQuizStep && document.querySelector('.posCatalog_active .icon_Completed'));
+        return Boolean(!anySubmitBtn && isQuizStep && document.querySelector('.posCatalog_active .icon_Completed'));
     }
 
     function detectQuizUnavailableReason() {
-        const docs = courseDocuments();
+        const docs = quizContentDocuments();
         for (const doc of docs) {
-            if (findButton(doc, '提交')) return '';
+            if (findQuizSubmitButton(doc)) return '';
         }
         if (extractQuestions().length > 0) return '';
-        const pattern = /(?:教师|老师)?未创建完成该(?:测验|作业|测试)|(?:该)?(?:测验|作业|测试)(?:尚未|暂未|还未)(?:创建|发布|开放|开始)|(?:测验|作业|测试)(?:已截止|已结束|已过期|已关闭)|未到(?:测验|作业|测试)(?:开放|开始)时间|(?:该)?(?:测验|作业|测试)暂无题目/;
+
+        // 结构性空测验页判断：cards 框架已完整加载且 mArg 明确不含任何 work 附件（如“暂无内容”空页签）
+        const cardsFrame = getVisibleCardsFrame();
+        if (cardsFrame) {
+            try {
+                const cd = cardsFrame.contentDocument;
+                const cw = cardsFrame.contentWindow;
+                if (cd && cd.readyState === 'complete' && cd.location?.href !== 'about:blank') {
+                    const mArg = cw?.mArg;
+                    const hasMArg = Boolean(mArg && typeof mArg === 'object');
+                    const atts = Array.isArray(mArg?.attachments) ? mArg.attachments : [];
+                    const hasWorkAtt = atts.some((a) => /^(workid|work)$/i.test(String(a?.type || '')));
+                    const hasWorkDom = Boolean(cd.querySelector('iframe[src*="/work/"], iframe[src*="work-do-home"], iframe[src*="dowork"], .questionLi, .TiMu, .singleQuesId, .question-card'));
+                    if (hasMArg && !hasWorkAtt && !hasWorkDom) {
+                        const shortText = clean(cd.body?.innerText || '').slice(0, 30);
+                        return '当前页签不含测验任务点' + (shortText ? '（' + shortText + '）' : '');
+                    }
+                }
+            } catch {
+                // ignore cross-origin
+            }
+        }
+
+        const pattern = /(?:教师|老师)?未创建完成该?(?:测验|作业|测试)|(?:该|当前)?(?:测验|作业|测试)(?:尚未|暂未|还未|未)(?:创建|发布|开放|开始|布置)|(?:该|当前)?(?:测验|作业|测试)(?:已截止|已结束|已过期|已关闭|不存在|已被删除|已失效)|未到(?:测验|作业|测试)(?:开放|开始)时间|(?:该|当前)?(?:测验|作业|测试)?(?:暂无题目|暂无内容|暂无测验|暂无作业|没有题目|无题目)|(?:仅限|请在)(?:手机端|移动端|学习通\\s*APP|客户端)(?:作答|完成|查看)/;
         for (const doc of docs) {
             const text = clean(doc.body?.innerText);
             if (!text) continue;
@@ -379,10 +560,18 @@ export function buildPageAgentScript(options = {}) {
         const usedRoots = [];
 
         const isInsideUsedRoot = (el) => usedRoots.some((r) => r && r.contains(el));
+        const isCollapsedAnswerEditor = (el) => {
+            if (!visible(card)) return false;
+            const host = el.closest('.blankItemInp, .blankItemDiv, .stem_answer, .Sub_editor');
+            if (host && visible(host)) return true;
+            const hiddenWrap = el.closest('.textDIV, .divText');
+            if (hiddenWrap && card.contains(hiddenWrap) && visible(hiddenWrap.parentElement)) return true;
+            return false;
+        };
 
-        // 1. 优先识别 UEditor 富文本编辑器（学习通填空/简答最常见形态）
+        // 1. 优先识别 UEditor 富文本编辑器（含学习通新版填空题默认折叠在 display:none 的 .textDIV 内的编辑器）
         const frames = Array.from(card.querySelectorAll('iframe')).filter((fr) => {
-            if (!visible(fr)) return false;
+            if (!visible(fr) && !isCollapsedAnswerEditor(fr)) return false;
             if (/^ueditor_/i.test(fr.id || '')) return true;
             if (fr.closest('.edui-editor, .edui-default')) return true;
             try {
@@ -406,12 +595,36 @@ export function buildPageAgentScript(options = {}) {
             }
             if (textarea) usedTextareas.add(textarea);
             usedRoots.push(editorRoot);
+            const blankWrap = iframe.closest('.blankItemInp, .blankItemDiv')
+                || iframe.closest('.textDIV, .divText')?.parentElement
+                || null;
+            const previewDiv = blankWrap ? blankWrap.querySelector('.InpDIV, [id^="inpDiv"]') : null;
             fields.push({
                 kind: 'ueditor',
                 iframe,
                 textarea,
+                previewDiv,
                 editorId: textarea?.id || editorRoot.id || '',
-                root: editorRoot,
+                root: visible(editorRoot) ? editorRoot : (previewDiv || blankWrap || editorRoot),
+            });
+        }
+
+        // 1.5 兜底识别尚未挂载 iframe 的折叠填空/主观题隐藏 textarea（如 answerEditor* 懒加载形态）
+        for (const ta of card.querySelectorAll('textarea[id^="answerEditor"], textarea[name^="answerEditor"], .blankItemInp textarea[id^="answer"], .blankItemDiv textarea[id^="answer"]')) {
+            if (usedTextareas.has(ta) || isInsideUsedRoot(ta) || ta.disabled || ta.readOnly) continue;
+            if (!isCollapsedAnswerEditor(ta)) continue;
+            usedTextareas.add(ta);
+            const blankWrap = ta.closest('.blankItemInp, .blankItemDiv')
+                || ta.closest('.textDIV, .divText')?.parentElement
+                || null;
+            const previewDiv = blankWrap ? blankWrap.querySelector('.InpDIV, [id^="inpDiv"]') : null;
+            fields.push({
+                kind: 'ueditor',
+                iframe: null,
+                textarea: ta,
+                previewDiv,
+                editorId: ta.id || ta.name || '',
+                root: visible(ta) ? ta : (previewDiv || blankWrap || ta),
             });
         }
 
@@ -507,7 +720,8 @@ export function buildPageAgentScript(options = {}) {
                 .replace(/<[^>]+>/g, ' ')
                 .replace(/&nbsp;/gi, ' ');
             const taText = clean(rawTa);
-            return bodyText || taText;
+            const previewText = clean(field.previewDiv?.innerText || field.previewDiv?.textContent || '');
+            return bodyText || taText || previewText;
         }
         if (field.kind === 'input' || field.kind === 'textarea') {
             return clean(field.element?.value || '');
@@ -524,13 +738,14 @@ export function buildPageAgentScript(options = {}) {
         const html = toEditorHtml(text);
 
         if (field.kind === 'ueditor') {
-            const win = field.iframe?.ownerDocument?.defaultView;
+            const win = (field.iframe || field.textarea)?.ownerDocument?.defaultView;
+            let syncedHtml = '';
             try {
                 let editorInst = null;
                 if (win?.UE?.instants) {
                     for (const key of Object.keys(win.UE.instants)) {
                         const inst = win.UE.instants[key];
-                        if (inst && (inst.iframe === field.iframe || (field.editorId && inst.key === field.editorId))) {
+                        if (inst && ((field.iframe && inst.iframe === field.iframe) || (field.editorId && inst.key === field.editorId))) {
                             editorInst = inst;
                             break;
                         }
@@ -542,6 +757,13 @@ export function buildPageAgentScript(options = {}) {
                 if (editorInst && typeof editorInst.setContent === 'function') {
                     editorInst.setContent(html);
                     if (typeof editorInst.sync === 'function') editorInst.sync();
+                    if (typeof editorInst.fireEvent === 'function') {
+                        try { editorInst.fireEvent('contentChange'); } catch { /* ignore */ }
+                        try { editorInst.fireEvent('blur'); } catch { /* ignore */ }
+                    }
+                    if (typeof editorInst.getContent === 'function') {
+                        syncedHtml = String(editorInst.getContent() || '');
+                    }
                 }
             } catch {
                 // fallback to direct iframe/textarea write
@@ -558,7 +780,10 @@ export function buildPageAgentScript(options = {}) {
                 // ignore cross-origin
             }
             if (field.textarea && !clean(field.textarea.value || '')) {
-                setNativeInputValue(field.textarea, html);
+                setNativeInputValue(field.textarea, syncedHtml || html);
+            }
+            if (field.previewDiv && !clean(field.previewDiv.innerText || field.previewDiv.textContent || '')) {
+                field.previewDiv.innerHTML = syncedHtml || html;
             }
             return Boolean(readEditableFieldText(field));
         }
@@ -580,7 +805,7 @@ export function buildPageAgentScript(options = {}) {
 
     function extractNonObjectiveTitle(card, anchorEl) {
         const clone = card.cloneNode(true);
-        for (const junk of clone.querySelectorAll('.edui-editor, .edui-default, .stem_answer, .divText, .answer_p, textarea, input, iframe, script, style, [contenteditable="true"]')) {
+        for (const junk of clone.querySelectorAll('.edui-editor, .edui-default, .stem_answer, .divText, .textDIV, .blankItemDiv, .Zy_ulTk, .answer_p, textarea, input, iframe, script, style, [contenteditable="true"]')) {
             junk.remove();
         }
         let text = clean(clone.innerText || clone.textContent);
@@ -1032,34 +1257,93 @@ export function buildPageAgentScript(options = {}) {
             },
 
             _inspectCardsAttachments() {
-                const cardsFrame = Array.from(document.querySelectorAll('iframe[src*="/knowledge/cards"]'))
-                    .find((frame) => frame.getClientRects().length > 0);
+                const cardsFrame = getVisibleCardsFrame();
                 if (!cardsFrame) {
-                    return { ready: false, hasVideo: false, hasWork: false, hasUnfinishedJob: false, allVideosPassed: false, nonVideoLabel: '' };
+                    return {
+                        hasCardsFrame: false,
+                        ready: false,
+                        hasMArg: false,
+                        hasVideo: false,
+                        hasWork: false,
+                        hasUnfinishedJob: false,
+                        allVideosPassed: false,
+                        allWorksPassed: false,
+                        isEmptyCards: false,
+                        nonVideoLabel: '',
+                    };
                 }
                 try {
                     const cd = cardsFrame.contentDocument;
                     const cw = cardsFrame.contentWindow;
                     if (!cd || cd.readyState === 'loading' || cd.location?.href === 'about:blank') {
-                        return { ready: false, hasVideo: false, hasWork: false, hasUnfinishedJob: false, allVideosPassed: false, nonVideoLabel: '' };
+                        return {
+                            hasCardsFrame: true,
+                            ready: false,
+                            hasMArg: false,
+                            hasVideo: false,
+                            hasWork: false,
+                            hasUnfinishedJob: false,
+                            allVideosPassed: false,
+                            allWorksPassed: false,
+                            isEmptyCards: false,
+                            nonVideoLabel: '',
+                        };
                     }
                     const mArg = cw?.mArg;
                     const hasMArg = Boolean(mArg && typeof mArg === 'object');
+                    if (cd.readyState !== 'complete' && !hasMArg) {
+                        return {
+                            hasCardsFrame: true,
+                            ready: false,
+                            hasMArg: false,
+                            hasVideo: false,
+                            hasWork: false,
+                            hasUnfinishedJob: false,
+                            allVideosPassed: false,
+                            allWorksPassed: false,
+                            isEmptyCards: false,
+                            nonVideoLabel: '',
+                        };
+                    }
                     const atts = Array.isArray(mArg?.attachments) ? mArg.attachments : [];
                     const hasVideo = atts.some((a) => a?.type === 'video') ||
                         Boolean(cd.querySelector('iframe.ans-insertvideo-online, iframe[src*="/video/"], video'));
-                    const hasWork = atts.some((a) => a?.type === 'workid' || a?.type === 'work') ||
-                        Boolean(cd.querySelector('iframe[src*="/work/"], .questionLi, .TiMu, .singleQuesId, .question-card'));
+                    const workAtts = atts.filter((a) => /^(workid|work)$/i.test(String(a?.type || '')));
+                    const hasWorkDom = Boolean(
+                        cd.querySelector('iframe[src*="/work/"], iframe[src*="work-do-home"], iframe[src*="dowork"], .questionLi, .TiMu, .singleQuesId, .question-card') ||
+                        findQuizSubmitButton(cd),
+                    );
+                    const hasWork = workAtts.length > 0 || hasWorkDom;
                     const attachCards = Array.from(cd.querySelectorAll('.ans-attach-ct'));
                     const allDomCardsFinished = attachCards.length > 0 && attachCards.every((c) => c.classList.contains('ans-job-finished'));
                     const hasUnfinishedJob = !allDomCardsFinished && atts.some((a) => Boolean(a?.job) && !a?.isPassed);
                     const videoAtts = atts.filter((a) => a?.type === 'video');
                     const allVideosPassed = videoAtts.length > 0 && videoAtts.every((a) => Boolean(a?.isPassed));
+                    const workDomCards = attachCards.filter((c) =>
+                        Boolean(c.querySelector('iframe[src*="/work/"], iframe[src*="work-do-home"], iframe[src*="dowork"]')),
+                    );
+                    const allWorksPassed = (workAtts.length > 0 && workAtts.every((a) => Boolean(a?.isPassed))) ||
+                        (workDomCards.length > 0 && workDomCards.every((c) => c.classList.contains('ans-job-finished')));
+
+                    const cardsText = clean(cd.body?.innerText || '');
+                    const hasAnySubFrame = Boolean(cd.querySelector('iframe'));
+                    const isEmptyCards = Boolean(
+                        !hasVideo &&
+                        !hasWork &&
+                        attachCards.length === 0 &&
+                        !hasAnySubFrame &&
+                        (
+                            (hasMArg && atts.length === 0) ||
+                            /^(?:暂无内容|暂无数据|暂无题目|无内容|空|)$/.test(cardsText)
+                        ),
+                    );
 
                     let nonVideoLabel = '';
                     if (!hasVideo && !hasWork) {
                         const types = atts.map((a) => String(a?.type || '').toLowerCase());
-                        if (types.includes('vote') || cd.querySelector('iframe[src*="/vote/"]')) {
+                        if (isEmptyCards) {
+                            nonVideoLabel = cardsText ? ('空白页（' + cardsText.slice(0, 20) + '）') : '空白页';
+                        } else if (types.includes('vote') || cd.querySelector('iframe[src*="/vote/"]')) {
                             nonVideoLabel = '调查问卷';
                         } else if (types.some((t) => /^(document|ppt|pptx|pdf)$/.test(t)) || cd.querySelector('iframe[src*="/pdf/"], iframe[src*="/doc/"]')) {
                             nonVideoLabel = '文档/PPT';
@@ -1073,9 +1357,31 @@ export function buildPageAgentScript(options = {}) {
                             nonVideoLabel = '图文/阅读页';
                         }
                     }
-                    return { ready: true, hasMArg, hasVideo, hasWork, hasUnfinishedJob, allVideosPassed, nonVideoLabel };
+                    return {
+                        hasCardsFrame: true,
+                        ready: true,
+                        hasMArg,
+                        hasVideo,
+                        hasWork,
+                        hasUnfinishedJob,
+                        allVideosPassed,
+                        allWorksPassed,
+                        isEmptyCards,
+                        nonVideoLabel,
+                    };
                 } catch {
-                    return { ready: false, hasMArg: false, hasVideo: false, hasWork: false, hasUnfinishedJob: false, allVideosPassed: false, nonVideoLabel: '' };
+                    return {
+                        hasCardsFrame: true,
+                        ready: false,
+                        hasMArg: false,
+                        hasVideo: false,
+                        hasWork: false,
+                        hasUnfinishedJob: false,
+                        allVideosPassed: false,
+                        allWorksPassed: false,
+                        isEmptyCards: false,
+                        nonVideoLabel: '',
+                    };
                 }
             },
 
@@ -1384,6 +1690,7 @@ export function buildPageAgentScript(options = {}) {
                 try {
                     const cd = cardsFrame.contentDocument;
                     if (!cd || cd.readyState === 'loading' || cd.location?.href === 'about:blank') return true;
+                    if (cd.readyState !== 'complete' && !cardsFrame.contentWindow?.mArg) return true;
                     if (!(cd.body?.innerHTML || '').trim()) return true;
                     const nestedFrames = Array.from(cd.querySelectorAll('iframe.ans-insertvideo-online, iframe[src*="video"]'));
                     for (const nf of nestedFrames) {
@@ -1541,8 +1848,7 @@ export function buildPageAgentScript(options = {}) {
             },
 
             _findPendingDocument() {
-                const cardsFrame = Array.from(document.querySelectorAll('iframe[src*="/knowledge/cards"]'))
-                    .find((frame) => frame.getClientRects().length > 0);
+                const cardsFrame = getVisibleCardsFrame();
                 if (!cardsFrame) return null;
                 let cd;
                 let cw;
@@ -1551,21 +1857,29 @@ export function buildPageAgentScript(options = {}) {
                     cw = cardsFrame.contentWindow;
                 } catch { return null; }
                 if (!cd) return null;
+                const mArg = cw?.mArg;
+                const hasMArg = Boolean(mArg && typeof mArg === 'object');
+                const atts = Array.isArray(mArg?.attachments) ? mArg.attachments : [];
+                const hasDocJobAttachment = atts.some((a) => /^(document|ppt|pptx|pdf)$/i.test(String(a?.type || '')) && Boolean(a?.job) && !a?.isPassed);
+                // 若 mArg 已加载且明确没有任何未完成的文档任务点（job:true），绝不误扫非任务点参考课件
+                if (hasMArg && !hasDocJobAttachment) return null;
+
                 const docFrames = new Set(Array.from(cd.querySelectorAll(
                     'iframe[src*="/pdf/"], iframe[src*="/doc/"], iframe[src*="/ppt/"], iframe[src*="doc-viewer"], iframe.insertdoc-online-ppt, iframe.insertdoc-online-pdf',
                 )));
-                const atts = Array.isArray(cw?.mArg?.attachments) ? cw.mArg.attachments : [];
-                const hasDocAttachment = atts.some((a) => /^(document|ppt|pptx|pdf)$/i.test(String(a?.type || '')) && !a?.isPassed);
-                if (hasDocAttachment) {
+                if (hasDocJobAttachment) {
                     for (const fr of cd.querySelectorAll('.ans-attach-ct:not(.ans-job-finished) iframe')) {
                         const src = String(fr.getAttribute('src') || '');
                         if (/\\/(video|work|vote|audio)\\//i.test(src)) continue;
                         docFrames.add(fr);
                     }
                 }
+                const pageHasJobIcons = Boolean(cd.querySelector('.ans-attach-ct .ans-job-icon'));
                 for (const fr of docFrames) {
                     const box = fr.closest('.ans-attach-ct');
                     if (box?.classList?.contains('ans-job-finished')) continue;
+                    // 若页面中任务点卡片普遍带 .ans-job-icon，则跳过无任务点图标的可选参考文档
+                    if (pageHasJobIcons && box && !box.querySelector('.ans-job-icon')) continue;
                     const keyEl = box || fr;
                     if (this._completedDocs.has(keyEl)) continue;
                     let fd = null;
@@ -1582,6 +1896,7 @@ export function buildPageAgentScript(options = {}) {
                 try {
                     this._setState('reading');
                     emitLog('info', '检测到 PPT/PDF 文档任务点，开始模拟逐页阅读...');
+                    try { docTask.container?.scrollIntoView?.({ block: 'center' }); } catch { /* ignore */ }
                     const stepMs = Math.max(150, Number(this.configs.docStepMs) || 1400);
                     const collectViewerDocs = () => {
                         const list = [];
@@ -1604,6 +1919,14 @@ export function buildPageAgentScript(options = {}) {
                         const docs = collectViewerDocs();
                         let progressed = false;
 
+                        // 0. 若存在遮罩完成层且可见，点击触发完成
+                        for (const d of docs) {
+                            const mask = d.querySelector('#maskLayer');
+                            if (mask && visible(mask)) {
+                                try { mask.click(); progressed = true; } catch { /* ignore */ }
+                            }
+                        }
+
                         // 1. 优先点击文档查看器的“下一页”按钮
                         for (const d of docs) {
                             const nextBtn = d.querySelector('.mkeRiu_next, .nextBtn:not(.disabled), #nextBtn:not(.disabled), button[title*="下一页"], a[title*="下一页"]')
@@ -1618,7 +1941,7 @@ export function buildPageAgentScript(options = {}) {
                             }
                         }
 
-                        // 2. 同时平滑向下滚动文档主容器，兼容滚屏触发完成的 PDF/PPT 视图
+                        // 2. 同时平滑向下滚动文档主容器，兼容滚屏触发完成的 PDF/PPT（含 screen/file 视图）
                         for (const d of docs) {
                             const scrollers = [
                                 ...Array.from(d.querySelectorAll('.fileBox, .panView, #img, #pdfContainer, .mkeRiu_box, .viewerContainer')),
@@ -1629,6 +1952,10 @@ export function buildPageAgentScript(options = {}) {
                                     const before = sc.scrollTop;
                                     const delta = Math.max(240, Math.floor(sc.clientHeight * 0.85));
                                     sc.scrollTop = Math.min(sc.scrollHeight - sc.clientHeight, before + delta);
+                                    try {
+                                        sc.dispatchEvent(new Event('scroll', { bubbles: true }));
+                                        d.defaultView?.dispatchEvent?.(new Event('scroll'));
+                                    } catch { /* ignore */ }
                                     if (sc.scrollTop > before + 2) progressed = true;
                                 }
                             }
@@ -1655,9 +1982,19 @@ export function buildPageAgentScript(options = {}) {
                     }
 
                     this._completedDocs.add(docTask.keyEl);
-                    if (this.configs.autoAdvanceNoVideo) {
-                        emitLog('warn', 'PPT/PDF 文档已翻阅到底部但未检测到平台完成标记，按配置自动进入下一节');
-                        this.nextUnit();
+                    const cardsInfo = this._inspectCardsAttachments();
+                    const hasMoreSameTab = Boolean(
+                        this._findPendingDocument() ||
+                        this._findPendingAudio() ||
+                        (this.configs.mode === 'full' && cardsInfo.ready && cardsInfo.hasWork && !cardsInfo.allWorksPassed && !quizCompleted()),
+                    );
+                    if (hasMoreSameTab) {
+                        emitLog('warn', '当前 PPT/PDF 文档已翻阅到底部但未检测到完成标记，继续处理本页后续任务点...');
+                        this._tryTimes = 0;
+                        this._scheduleTimer(() => this.play(), 1000);
+                    } else if (this.configs.autoAdvanceNoVideo || cardsInfo.hasVideo) {
+                        emitLog('warn', 'PPT/PDF 文档已翻阅到底部但未检测到平台完成标记，自动继续进入下一节');
+                        this.nextUnit(true);
                     } else {
                         this._setState('stopped');
                         const msg = 'PPT/PDF 文档已翻阅到底部但未检测到平台完成标记，已安全暂停（可手动核查或点「下一节」继续）';
@@ -1840,6 +2177,8 @@ export function buildPageAgentScript(options = {}) {
                         try { this._initCellData(true); } catch { /* ignore */ }
                     }
 
+                    const cardsInfo = this._inspectCardsAttachments();
+
                     if (this._isChapterTest()) {
                         this._videoEl = null;
                         this._isPlaying = false;
@@ -1848,18 +2187,22 @@ export function buildPageAgentScript(options = {}) {
                         return;
                     }
 
-                    const el = this._getVideoEl();
-                    const cardsInfo = this._inspectCardsAttachments();
+                    const allVideos = this._findAllCourseVideos();
+                    const allVideosFinished = Boolean(
+                        (allVideos.length > 0 && allVideos.every((item) => item.finished)) ||
+                        (cardsInfo.ready && cardsInfo.allVideosPassed),
+                    );
+                    const el = allVideosFinished ? null : this._getVideoEl();
                     if (!el) {
                         const stepTitle = this._currentStepTitle();
                         const stillLoading = this._isPageStillLoading();
-                        if (stepTitle && stepTitle !== '视频' && !isChapterTestTitle(stepTitle) && this._advanceLearningStep()) {
+                        if (!allVideosFinished && stepTitle && stepTitle !== '视频' && !isChapterTestTitle(stepTitle) && this._advanceLearningStep()) {
                             this._setState('switching');
                             emitLog('info', '当前页签为「' + stepTitle + '」，已自动切换到“视频”页签');
                             this._scheduleTimer(() => this.play(), 2000);
                             return;
                         }
-                        if (cardsInfo.ready && (!cardsInfo.hasVideo || cardsInfo.allVideosPassed) && this.configs.autoCompleteDocAudio && !this._docAudioBusy && !cardsInfo.hasWork) {
+                        if (cardsInfo.ready && (!cardsInfo.hasVideo || allVideosFinished) && this.configs.autoCompleteDocAudio && !this._docAudioBusy) {
                             const audioTask = this._findPendingAudio();
                             if (audioTask) {
                                 this._handleAudioTask(audioTask.audio, audioTask.container);
@@ -1870,6 +2213,30 @@ export function buildPageAgentScript(options = {}) {
                                 this._handleDocumentTask(docTask);
                                 return;
                             }
+                        }
+                        if (allVideosFinished) {
+                            if (this._docAudioBusy) return;
+                            if (this.configs.mode === 'full' && cardsInfo.ready && cardsInfo.hasWork && !cardsInfo.allWorksPassed && !quizCompleted()) {
+                                this._videoEl = null;
+                                this._isPlaying = false;
+                                this._clearCheckInterval();
+                                emitLog('info', '当前小节视频已全部完成，检测到同页签待完成测验，准备作答...');
+                                this._advanceChapterTest();
+                                return;
+                            }
+                            this._videoEl = null;
+                            this._isPlaying = false;
+                            this._clearCheckInterval();
+                            const hasNextNode = this._hasNextTabInCurrentUnit() || this._hasNextCourseUnit();
+                            if (!hasNextNode) {
+                                this._setState('completed');
+                                emitLog('success', '本课程全部章节任务点已学习完成！');
+                                sendToHost({ type: 'courseCompleted' });
+                            } else {
+                                emitLog('info', '检测到当前小节视频及相关任务点均已完成，直接进入下一步...');
+                                this.nextUnit();
+                            }
+                            return;
                         }
                         if (cardsInfo.ready && !cardsInfo.hasVideo) {
                             if (cardsInfo.hasWork) {
@@ -1891,15 +2258,15 @@ export function buildPageAgentScript(options = {}) {
                             this._clearCheckInterval();
                             const label = cardsInfo.nonVideoLabel || stepTitle || '图文/阅读页';
                             if (!cardsInfo.hasUnfinishedJob) {
-                                // 阅读页、调查问卷等非任务点页面无需死等视频：有下一节则自动跳过，已是末节则标记课程完成
-                                const hasNextNode = this._hasNextCourseUnit();
+                                // 阅读页、空白页、调查问卷等非任务点页面无需死等视频：有下一节/页签则自动跳过，已是末节则标记课程完成
+                                const hasNextNode = this._hasNextTabInCurrentUnit() || this._hasNextCourseUnit();
                                 if (!hasNextNode) {
                                     this._setState('completed');
                                     emitLog('success', '全部课程任务点已学习完成！（末节为「' + label + '」，无待完成任务点）');
                                     sendToHost({ type: 'courseCompleted' });
                                 } else {
                                     emitLog('info', '当前小节为「' + label + '」（无视频且无待完成任务点），自动进入下一节...');
-                                    this.nextUnit();
+                                    this.nextUnit(true);
                                 }
                                 return;
                             }
@@ -2144,7 +2511,11 @@ export function buildPageAgentScript(options = {}) {
             _isChapterTest() {
                 if (!isChapterTestTitle(this._currentStepTitle())) return false;
                 const cardsInfo = this._inspectCardsAttachments();
+                // cards 框架仍在加载时先等待就绪，避免读取旧页签或空框架状态误判
+                if (cardsInfo.hasCardsFrame && !cardsInfo.ready) return false;
                 if (cardsInfo.ready && cardsInfo.hasVideo && !cardsInfo.allVideosPassed) return false;
+                // 结构化判定：mArg 已加载且明确不含任何 work 附件（如“小节测验 -> 暂无内容”空页签或纯文档页），绝不误入测验作答
+                if (cardsInfo.ready && (cardsInfo.isEmptyCards || (cardsInfo.hasMArg && !cardsInfo.hasWork))) return false;
                 return true;
             },
 
@@ -2448,8 +2819,13 @@ export function buildPageAgentScript(options = {}) {
                         continue;
                     }
                     if (isChapterTestTitle(currentStep)) {
-                        stepReady = true;
-                        break;
+                        const cardsInfo = this._inspectCardsAttachments();
+                        const cardsNavigated = !cardsInfo.hasCardsFrame || !previousCardsSrc || cardsSrc !== previousCardsSrc;
+                        if ((cardsNavigated && (!cardsInfo.hasCardsFrame || cardsInfo.ready)) || (changedAtAttempt >= 0 && attempt - changedAtAttempt >= 6)) {
+                            stepReady = true;
+                            break;
+                        }
+                        continue;
                     }
                     this._videoEl = null;
                     const nextVideo = this._getVideoEl();
@@ -2472,6 +2848,8 @@ export function buildPageAgentScript(options = {}) {
                 this._nextUnitPending = false;
                 this._liveTaskBusy = false;
                 this._completedVideos = new WeakSet();
+                this._completedAudio = new WeakSet();
+                this._completedDocs = new WeakSet();
                 this._tryTimes = 0;
                 this._chapterAdvanceTimes = 0;
                 this._videoEl = null;
@@ -2535,6 +2913,8 @@ export function buildPageAgentScript(options = {}) {
                 emitLog('info', '点击切换到：' + title);
                 clickable.click();
                 this._completedVideos = new WeakSet();
+                this._completedAudio = new WeakSet();
+                this._completedDocs = new WeakSet();
                 this._liveTaskBusy = false;
                 this._tryTimes = 0;
                 this._chapterAdvanceTimes = 0;
@@ -2624,7 +3004,7 @@ export function buildPageAgentScript(options = {}) {
             },
 
             async _revealQuizQuestions() {
-                const submit = courseDocuments().map((doc) => findButton(doc, '提交')).find(Boolean);
+                const submit = quizContentDocuments().map((doc) => findQuizSubmitButton(doc)).find(Boolean);
                 if (!submit) return;
                 let scroller = submit.parentElement;
                 while (scroller && scroller !== submit.ownerDocument.body) {
@@ -2649,10 +3029,12 @@ export function buildPageAgentScript(options = {}) {
             async _waitForQuizQuestions() {
                 let submitDoc = null;
                 let unavailableHits = 0;
+                let lastSettledSig = '';
+                let settledStableTicks = 0;
                 for (let attempt = 0; attempt < 240; attempt++) {
                     if (stopped) throw new Error('脚本已停止');
                     if (quizCompleted()) return null;
-                    submitDoc = courseDocuments().find((doc) => findButton(doc, '提交'));
+                    submitDoc = quizContentDocuments().find((doc) => findQuizSubmitButton(doc));
                     if (submitDoc) break;
                     const unavailableReason = detectQuizUnavailableReason();
                     if (unavailableReason) {
@@ -2663,12 +3045,38 @@ export function buildPageAgentScript(options = {}) {
                     } else {
                         unavailableHits = 0;
                     }
+                    // 结构化兜底：若页面及子框架全部加载完成、同源可读且无加载中指示，但内容长时间静止且始终无提交按钮，直接识别为不可作答测验并跳过
+                    const readiness = inspectQuizFrameReadiness();
+                    if (readiness.allAccessible && readiness.allComplete && !readiness.hasLoadingHint) {
+                        if (readiness.signature === lastSettledSig) {
+                            settledStableTicks++;
+                        } else {
+                            lastSettledSig = readiness.signature;
+                            settledStableTicks = 1;
+                        }
+                        const preview = readiness.previewText ? ('（页面显示：' + readiness.previewText + '）') : '';
+                        if (!readiness.hasWorkFrame && settledStableTicks >= 12) {
+                            return { unavailableReason: '测验页已加载完成但未包含测验框架' + preview };
+                        }
+                        if (readiness.hasWorkFrame && settledStableTicks >= 30) {
+                            return { unavailableReason: '测验框架已加载完成但无可提交按钮' + preview };
+                        }
+                    } else {
+                        lastSettledSig = '';
+                        settledStableTicks = 0;
+                    }
                     if (attempt > 0 && attempt % 30 === 0) {
                         emitLog('info', '测验提交按钮仍在加载（已等待 ' + (attempt / 2) + ' 秒）');
                     }
                     await sleep(500);
                 }
-                if (!submitDoc) throw new Error('等待 120 秒未找到测验“提交”按钮');
+                if (!submitDoc) {
+                    const lastReadiness = inspectQuizFrameReadiness();
+                    const detail = !lastReadiness.allAccessible
+                        ? '（存在跨源测验框架无法读取）'
+                        : (!lastReadiness.allComplete ? '（测验框架仍在加载未完成）' : '');
+                    throw new Error('等待 120 秒未找到测验“提交”按钮' + detail);
+                }
 
                 await this._revealQuizQuestions();
                 let previousSignature = '';
@@ -2823,7 +3231,7 @@ export function buildPageAgentScript(options = {}) {
             async _submitQuiz(doc) {
                 if (stopped) throw new Error('脚本已停止');
                 if (this.configs.mode === 'exam') throw new Error('考试辅助模式禁止自动交卷');
-                const submit = findButton(doc, '提交');
+                const submit = findQuizSubmitButton(doc);
                 if (!submit) throw new Error('未找到测验提交按钮');
                 submit.scrollIntoView({ block: 'center' });
                 emitLog('info', '所有选项已勾选，正在提交章节测验...');
@@ -2947,7 +3355,7 @@ export function buildPageAgentScript(options = {}) {
                     const confirm = await askHost('confirmQuizSubmit', { answers: answerSummary }, 0);
                     if (!confirm?.submit) {
                         emitLog('warn', '已按你的选择跳过本次提交，进入下一步');
-                        return { advance: true, manualSkip: false };
+                        return { advance: true, manualSkip: true };
                     }
                 }
 
@@ -3540,6 +3948,22 @@ export function buildPageAgentScript(options = {}) {
                     emitLog('success', '「' + title + '」当前视频播放完成，继续播放本节下一个视频任务点（剩余 ' + remaining.length + ' 个）');
                     this._videoEl = remaining[0].video;
                     this._scheduleTimer(() => this.play(), 1000);
+                    return;
+                }
+
+                if (this.configs.autoCompleteDocAudio && !this._docAudioBusy && (this._findPendingAudio() || this._findPendingDocument())) {
+                    emitLog('success', '「' + title + '」视频播放完成，继续处理本页剩余文档/音频任务点...');
+                    this._videoEl = null;
+                    this._tryTimes = 0;
+                    this._scheduleTimer(() => this.play(), 1000);
+                    return;
+                }
+
+                const cardsInfo = this._inspectCardsAttachments();
+                if (this.configs.mode === 'full' && cardsInfo.ready && cardsInfo.hasWork && !cardsInfo.allWorksPassed && !quizCompleted()) {
+                    emitLog('success', '「' + title + '」播放完成，当前页包含待完成测验，准备作答...');
+                    this._videoEl = null;
+                    this._advanceChapterTest();
                     return;
                 }
 
