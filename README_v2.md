@@ -1,3 +1,13 @@
+> [!WARNING]
+> **历史归档文档**：本文档仅用于记录仓库早期的 **V1 / V2** 控制台原型脚本（[`xuexitong.js`](xuexitong.js) 与 [`v2.js`](v2.js)），已停止维护，部分内容（如早期的 8x/16x 倍速说明）已不再适用于当前学习通页面。
+>
+> 请优先使用新版文档：
+> - 仓库总览与 V3 稳定版说明：[`README.md`](README.md)
+> - 主力桌面 CLI / 远程 Web 控制台 / 考试辅助手册：[`desktop-cli/README.md`](desktop-cli/README.md)
+> - Edge 控制台 AI 练习版：[`deepseek-console/README.md`](deepseek-console/README.md)
+
+---
+
 # 学习通自动刷课脚本
 
 此为学习通自动刷课脚本，使用方法简单，可以刷科目里的任务点
