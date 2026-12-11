@@ -99,6 +99,15 @@ export class CourseSessionRunner {
         this._bgDisabledForUrl = '';
         this._bgStallTimestamps = [];
         this._crashRetryTimestamps = [];
+        this._rendererRecoveryTimestamps = [];
+        this._watchdogBusy = false;
+        this._cdpUnresponsiveCount = 0;
+        this._lastHostActivityAt = 0;
+        this._silentReinjectedAt = 0;
+        this.rendererProbeTimeoutMs = options.rendererProbeTimeoutMs ?? 8000;
+        this.rendererUnresponsiveLimit = options.rendererUnresponsiveLimit ?? 4;
+        this.agentSilentReinjectMs = options.agentSilentReinjectMs ?? (120 * 1000);
+        this.agentSilentRecycleMs = options.agentSilentRecycleMs ?? (210 * 1000);
         this.watchdogTimer = null;
         this.lastInjectedUrl = '';
         this.lastInjectedAt = 0;
@@ -268,6 +277,9 @@ export class CourseSessionRunner {
 
     async startMonitoring(initialUrl = '') {
         this.running = true;
+        this._cdpUnresponsiveCount = 0;
+        this._lastHostActivityAt = Date.now();
+        this._silentReinjectedAt = 0;
         const currentUrl = initialUrl || await this.browser.getCurrentUrl();
         if (/passport2\.chaoxing\.com\/login/i.test(currentUrl)) {
             throw new Error('登录态已失效，页面跳转到了登录页。请返回主菜单重新登录学习通。');
@@ -285,6 +297,43 @@ export class CourseSessionRunner {
         }, 3000);
 
         return currentUrl;
+    }
+
+    async _triggerRendererRecovery(reason, summary) {
+        if (!this.running || this.stopping || this.recycling) return;
+        if (this.config.mode === 'exam') {
+            this.onLog('error', `${summary}（考试辅助模式禁止自动重启浏览器，请手动刷新或处理考场窗口）`);
+            return;
+        }
+        const now = Date.now();
+        this._rendererRecoveryTimestamps = this._rendererRecoveryTimestamps.filter((ts) => now - ts < 30 * 60 * 1000);
+        if (this.lastKnownStudyUrl && this._rendererRecoveryTimestamps.length < 4) {
+            this._rendererRecoveryTimestamps.push(now);
+            this._cdpUnresponsiveCount = 0;
+            this._silentReinjectedAt = 0;
+            this.onLog(
+                'warn',
+                `${summary}，正在自动重启无头浏览器并无缝续播（30 分钟内第 ${this._rendererRecoveryTimestamps.length}/4 次）...`,
+            );
+            try {
+                await this._recycleBrowser(reason);
+                return;
+            } catch (err) {
+                this.onLog('error', `自动恢复无头浏览器失败：${err.message}`);
+            }
+        } else {
+            this.onLog('error', `${summary}，自动恢复次数已达上限，已停止当前任务释放槽位，请检查课程页面后重试`);
+        }
+        this.running = false;
+        if (this.watchdogTimer) {
+            clearInterval(this.watchdogTimer);
+            this.watchdogTimer = null;
+        }
+        if (this.browser && !this.browser.exited) {
+            await this.browser.close().catch(() => {});
+            this.browser = null;
+        }
+        this.onBrowserCrashed({ code: -1, signal: String(reason || 'RENDERER_STALL').toUpperCase() });
     }
 
     async _bindPageEvents() {
@@ -319,10 +368,33 @@ export class CourseSessionRunner {
             }, 1200);
         });
 
-        this._cdpCleanup.push(offBinding, offLoad, offDom);
+        const offTargetCrashed = cdp.on('Inspector.targetCrashed', () => {
+            if (!this.running || this.stopping || this.recycling) return;
+            this._triggerRendererRecovery('renderer-crashed', '检测到标签页渲染进程意外崩溃（Aw, Snap!）').catch(() => {});
+        });
+
+        const offJsDialog = cdp.on('Page.javascriptDialogOpening', (params) => {
+            if (!this.running || this.config.mode === 'exam') return;
+            const kind = params?.type || 'alert';
+            const text = String(params?.message || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+            this.onLog('info', `检测到浏览器原生弹窗（${kind}${text ? `：${text}` : ''}），已自动确认防止页面卡死`);
+            cdp.send('Page.handleJavaScriptDialog', { accept: true }, 3000).catch(() => {});
+        });
+
+        this._cdpCleanup.push(offBinding, offLoad, offDom, offTargetCrashed, offJsDialog);
     }
 
     async _watchdogTick() {
+        if (this._watchdogBusy || !this.running || this.recycling || !this.browser || this.browser.exited) return;
+        this._watchdogBusy = true;
+        try {
+            await this._watchdogTickInner();
+        } finally {
+            this._watchdogBusy = false;
+        }
+    }
+
+    async _watchdogTickInner() {
         if (!this.running || this.recycling || !this.browser || this.browser.exited) return;
 
         if (this.config.mode === 'exam') {
@@ -411,19 +483,86 @@ export class CourseSessionRunner {
             return;
         }
 
-        // 检查是否弹出了新的 studentstudy 标签页
+        // 检查是否弹出了新的 studentstudy 标签页，并同步浏览器进程视角下的最新学习 URL
+        let browserLevelStudyUrl = '';
         try {
             const pages = await this.browser.listPages();
             const studyTab = pages.find((p) => /\/mycourse\/studentstudy/i.test(p.url || ''));
+            if (studyTab?.url) {
+                browserLevelStudyUrl = studyTab.url;
+                this.lastKnownStudyUrl = studyTab.url;
+            }
             if (studyTab && studyTab.id !== this.browser.currentTargetId) {
                 this.onLog('info', '检测到新打开的学习标签页，已自动切换接管');
                 await this.browser.attachToTarget(studyTab);
+                this._cdpUnresponsiveCount = 0;
+                this._lastHostActivityAt = Date.now();
+                this._silentReinjectedAt = 0;
                 await this._bindPageEvents();
                 await this._ensureAgentInjected(true);
                 return;
             }
         } catch {
             return;
+        }
+
+        // 轻量探测标签页渲染进程是否仍响应 CDP（防止渲染主线程假死而浏览器进程存活导致永久卡死）
+        if (this.browser.pageCdp && !this.browser.pageCdp.closed) {
+            try {
+                const probedUrl = String(
+                    await this.browser.pageCdp.evaluate('location.href', { timeoutMs: this.rendererProbeTimeoutMs }) || '',
+                );
+                this._cdpUnresponsiveCount = 0;
+                if (/\/mycourse\/studentstudy/i.test(probedUrl)) {
+                    this.lastKnownStudyUrl = probedUrl;
+                }
+            } catch {
+                if (browserLevelStudyUrl) {
+                    this.lastKnownStudyUrl = browserLevelStudyUrl;
+                }
+                this._cdpUnresponsiveCount++;
+                if (this._cdpUnresponsiveCount === 2) {
+                    this.onLog(
+                        'warn',
+                        `检测到页面渲染进程无响应（${this._cdpUnresponsiveCount}/${this.rendererUnresponsiveLimit}），尝试切回前台唤醒...`,
+                    );
+                    await this.browser.bringPrimaryTabToFront().catch(() => {});
+                } else if (this._cdpUnresponsiveCount >= this.rendererUnresponsiveLimit) {
+                    await this._triggerRendererRecovery(
+                        'renderer-unresponsive',
+                        '检测到无头浏览器渲染主线程持续假死无响应',
+                    );
+                    return;
+                }
+                await this._syncCookiesIfNeeded(false).catch(() => {});
+                return;
+            }
+        }
+
+        // 若渲染进程响应正常但页面控制脚本长期完全无心跳/日志，先尝试强制重新注入，仍无恢复则重启浏览器
+        const nowMs = Date.now();
+        const passiveStates = ['paused', 'stopped', 'completed', 'waiting_confirm', 'quiz_thinking'];
+        if (
+            this._lastHostActivityAt > 0 &&
+            !this.pendingConfirm &&
+            !passiveStates.includes(curState) &&
+            /\/mycourse\/studentstudy/i.test(this.lastKnownStudyUrl)
+        ) {
+            const silentMs = nowMs - this._lastHostActivityAt;
+            if (silentMs >= this.agentSilentRecycleMs && this._silentReinjectedAt > 0) {
+                await this._triggerRendererRecovery(
+                    'agent-silent-stall',
+                    `检测到页面控制脚本已连续 ${Math.round(silentMs / 1000)} 秒无心跳响应`,
+                );
+                return;
+            }
+            if (silentMs >= this.agentSilentReinjectMs && this._silentReinjectedAt === 0) {
+                this._silentReinjectedAt = nowMs;
+                this.onLog('warn', `页面控制脚本已 ${Math.round(silentMs / 1000)} 秒无心跳，正在尝试强制重新注入接管...`);
+                await this._ensureAgentInjected(true);
+                await this._syncCookiesIfNeeded(false).catch(() => {});
+                return;
+            }
         }
 
         await this._ensureAgentInjected(false);
@@ -452,11 +591,13 @@ export class CourseSessionRunner {
         try {
             let resumeUrl = this.lastKnownStudyUrl;
             if (this.browser && !this.browser.exited) {
-                await this._syncCookiesIfNeeded(true);
+                await Promise.race([this._syncCookiesIfNeeded(true), delayMs(4000)]).catch(() => {});
                 const liveUrl = await this.browser.pageCdp?.evaluate(
                     'window.__xxtDesktopAgent?._getCurrentStudyUrl?.() || location.href',
-                    { timeoutMs: 3000 },
-                ).catch(() => '') || await this.browser.getCurrentUrl().catch(() => '');
+                    { timeoutMs: 2500 },
+                ).catch(() => '') || await this.browser.listPages()
+                    .then((ps) => ps.find((p) => p.id === this.browser?.currentTargetId || /\/mycourse\/studentstudy/i.test(p.url || ''))?.url || '')
+                    .catch(() => '');
                 if (/\/mycourse\/studentstudy/i.test(liveUrl)) {
                     resumeUrl = liveUrl;
                     this.lastKnownStudyUrl = liveUrl;
@@ -476,6 +617,7 @@ export class CourseSessionRunner {
                     if (this.browser.pageCdp && !this.browser.pageCdp.closed) {
                         await this.browser.pageCdp.evaluate(
                             'window.__xxtDesktopAgent && window.__xxtDesktopAgent.destroy()',
+                            { timeoutMs: 2500 },
                         ).catch(() => {});
                     }
                 } finally {
@@ -511,9 +653,15 @@ export class CourseSessionRunner {
             this.lastKnownStudyUrl = /\/mycourse\/studentstudy/i.test(landed) ? landed : resumeUrl;
             this.lastInjectedUrl = '';
             this.lastInjectedAt = 0;
+            this._cdpUnresponsiveCount = 0;
+            this._lastHostActivityAt = Date.now();
+            this._silentReinjectedAt = 0;
             await this._bindPageEvents();
             await this._ensureAgentInjected(true);
-            this.onLog('success', '无头浏览器内存已释放并无缝恢复挂课');
+            const okMsg = reason === 'scheduled-memory-cleanup'
+                ? '无头浏览器内存已释放并无缝恢复挂课'
+                : '无头浏览器已重启并无缝恢复挂课';
+            this.onLog('success', okMsg);
         } finally {
             this.recycling = false;
         }
@@ -589,6 +737,9 @@ export class CourseSessionRunner {
             return;
         }
         if (!msg || !msg.type) return;
+        this._lastHostActivityAt = Date.now();
+        this._cdpUnresponsiveCount = 0;
+        this._silentReinjectedAt = 0;
 
         if (msg.type === 'log') {
             this.onLog(msg.level || 'info', msg.message || '');
@@ -1335,6 +1486,13 @@ export class CourseSessionRunner {
             await this.browser.navigate(this.liveReplay.liveUrl, 25000).catch(() => {});
             return;
         }
+        if (this.config.mode !== 'exam' && this.browser?.pageCdp && !this.browser.pageCdp.closed) {
+            const alive = await this.browser.pageCdp.evaluate('1', { timeoutMs: 5000 }).then(() => true).catch(() => false);
+            if (!alive) {
+                await this._triggerRendererRecovery('manual-rerun-unresponsive', '重新接管时检测到页面渲染进程假死');
+                return;
+            }
+        }
         await this._ensureAgentInjected(true);
     }
 
@@ -1506,10 +1664,11 @@ export class CourseSessionRunner {
         this._cdpCleanup = [];
         if (this.browser) {
             try {
-                await this._syncCookiesIfNeeded(true);
+                await Promise.race([this._syncCookiesIfNeeded(true), delayMs(4000)]).catch(() => {});
                 if (this.browser.pageCdp && !this.browser.pageCdp.closed) {
                     await this.browser.pageCdp.evaluate(
                         'window.__xxtDesktopAgent && window.__xxtDesktopAgent.destroy()',
+                        { timeoutMs: 2500 },
                     ).catch(() => {});
                     await delayMs(150);
                 }
