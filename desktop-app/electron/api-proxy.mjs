@@ -3,6 +3,7 @@ import { LOCAL_PROFILE_ID, normalizeServerUrl } from './profile-store.mjs';
 const SLOW_API_PATHS = new Set([
   '/api/courses',
   '/api/chapters',
+  '/api/exams',
   '/api/login/status',
   '/api/login/qr/cancel',
   '/api/deepseek/test',
@@ -10,9 +11,52 @@ const SLOW_API_PATHS = new Set([
   '/api/session/start',
   '/api/session/stop',
   '/api/queue/add',
+  '/api/queue/toggle',
   '/api/queue/dispatch',
   '/api/queue/retry',
+  '/api/exam/attachment/regenerate',
+  '/api/exam/attachment/upload',
+  '/api/exam/attachment/replace-file',
+  '/api/exam/resume-submit',
 ]);
+
+export function formatNetworkError(err, rawUrl = '') {
+  const name = String(err?.name || '');
+  const msg = String(err?.message || '');
+  const code = String(err?.cause?.code || err?.code || '');
+  let portHint = '';
+  if (rawUrl) {
+    try {
+      const u = new URL(/^https?:\/\//i.test(rawUrl) ? rawUrl : `http://${rawUrl}`);
+      if (!u.port) {
+        const defPort = u.protocol === 'https:' ? 443 : 80;
+        portHint = `（未填端口默认连 ${defPort} 端口，若服务端直接运行 --web 请补上 :8765）`;
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  if (name === 'TimeoutError' || name === 'AbortError' || code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT') {
+    return `连接服务器超时${portHint}`;
+  }
+  if (code === 'ECONNREFUSED' || code === 'UND_ERR_SOCKET' || code === 'ECONNRESET') {
+    return `无法连接到服务器（${code}）${portHint}`;
+  }
+  if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+    return `无法解析服务器域名或地址（${code}）`;
+  }
+  if (code === 'EHOSTUNREACH' || code === 'ENETUNREACH') {
+    return `目标服务器网络不可达（${code}）`;
+  }
+  if (/CERT|TLS|SSL/i.test(code) || /certificate/i.test(String(err?.cause?.message || ''))) {
+    return `HTTPS 证书校验失败（${code || err?.cause?.message || 'TLS error'}）`;
+  }
+  if (msg === 'fetch failed') {
+    const detail = code || err?.cause?.message || '';
+    return `网络请求失败${detail ? `（${detail}）` : ''}${portHint}`;
+  }
+  return msg || '网络连接失败';
+}
 
 function assertSafeApiPath(rawPath) {
   const path = String(rawPath || '').trim();
@@ -60,8 +104,14 @@ export class ApiProxy {
 
   async resolveTarget(profileId) {
     if (profileId === LOCAL_PROFILE_ID) {
-      if (this.engine.getStatus().state !== 'ready') {
+      const initial = this.engine.getStatus();
+      if (initial.state === 'error') {
+        throw new Error(initial.error || '本地引擎启动失败，请点击重启引擎');
+      }
+      if (initial.state === 'stopped') {
         await this.engine.start();
+      } else if (initial.state === 'starting') {
+        await this.engine.awaitRunningStart();
       }
       const st = this.engine.getStatus();
       if (st.state !== 'ready' || !st.port) {
@@ -105,7 +155,7 @@ export class ApiProxy {
       }
       const password = this.store.getRemotePassword(profileId);
       if (!password) return false;
-      const res = await this.remoteLogin(profileId, raw.username || 'admin', password, false);
+      const res = await this.remoteLogin(profileId, raw.username || 'admin', password, false, { silent: true });
       if (!res.ok && (res.status === 401 || res.status === 429)) {
         this.failedCredentialSig.set(profileId, sig);
       }
@@ -131,7 +181,7 @@ export class ApiProxy {
       }
       return { ok: true, status: resp.status, info };
     } catch (err) {
-      return { ok: false, status: 0, error: err?.message || '无法连接到目标服务器' };
+      return { ok: false, status: 0, error: formatNetworkError(err, rawBaseUrl) };
     }
   }
 
@@ -164,11 +214,13 @@ export class ApiProxy {
         error: resp.ok ? undefined : (json.error || `HTTP ${resp.status}`),
       };
     } catch (err) {
-      return { ok: false, authenticated: false, user: null, error: err?.message || '连接失败' };
+      const raw = profileId === LOCAL_PROFILE_ID ? null : this.store.getRemoteRaw(profileId);
+      return { ok: false, authenticated: false, user: null, error: formatNetworkError(err, raw?.baseUrl || '') };
     }
   }
 
-  async remoteLogin(profileId, username, password, rememberPassword = true) {
+  async remoteLogin(profileId, username, password, rememberPassword = true, options = {}) {
+    const silent = Boolean(options?.silent);
     const raw = this.store.getRemoteRaw(profileId);
     if (!raw) return { ok: false, error: '服务器档案不存在' };
     const cleanUser = String(username || raw.username || 'admin').trim();
@@ -192,14 +244,16 @@ export class ApiProxy {
       this.failedCredentialSig.delete(profileId);
       this.store.setRemoteCookie(profileId, pair);
       if (rememberPassword) {
-        this.store.setRemotePassword(profileId, cleanUser, cleanPass);
-      } else if (raw.username !== cleanUser) {
-        this.store.setRemotePassword(profileId, cleanUser, '');
+        this.store.setRemotePassword(profileId, cleanUser, cleanPass, { autoLogin: true });
+      } else if (!silent) {
+        this.store.setRemotePassword(profileId, cleanUser, '', { autoLogin: false });
       }
-      this.store.setActAs('', profileId);
+      if (!silent) {
+        this.store.setActAs('', profileId);
+      }
       return { ok: true, status: resp.status, user: json.user };
     } catch (err) {
-      return { ok: false, status: 0, error: err?.message || '网络请求失败' };
+      return { ok: false, status: 0, error: formatNetworkError(err, raw.baseUrl) };
     }
   }
 
@@ -228,7 +282,9 @@ export class ApiProxy {
     }
 
     const pathname = safePath.split('?')[0];
-    const timeoutMs = SLOW_API_PATHS.has(pathname) ? 90000 : 25000;
+    const timeoutMs = pathname === '/api/exam/attachment/regenerate'
+      ? 120000
+      : (SLOW_API_PATHS.has(pathname) ? 90000 : 25000);
 
     const execute = async (target) => {
       const headers = {};
@@ -267,7 +323,8 @@ export class ApiProxy {
       }
       return { ok: true, status: resp.status, data };
     } catch (err) {
-      return { ok: false, status: 0, error: err?.message || '网络连接失败' };
+      const raw = profileId === LOCAL_PROFILE_ID ? null : this.store.getRemoteRaw(profileId);
+      return { ok: false, status: 0, error: formatNetworkError(err, raw?.baseUrl || '') };
     }
   }
 
@@ -306,7 +363,8 @@ export class ApiProxy {
       const buf = Buffer.from(await resp.arrayBuffer());
       return { ok: true, status: resp.status, dataUrl: `data:${ct};base64,${buf.toString('base64')}` };
     } catch (err) {
-      return { ok: false, status: 0, error: err?.message || '加载图片失败' };
+      const raw = profileId === LOCAL_PROFILE_ID ? null : this.store.getRemoteRaw(profileId);
+      return { ok: false, status: 0, error: formatNetworkError(err, raw?.baseUrl || '') };
     }
   }
 }

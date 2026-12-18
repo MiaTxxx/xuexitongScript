@@ -12,6 +12,12 @@ export function buildPageAgentScript(options = {}) {
         examSolvedSignatures: Array.isArray(options.examSolvedSignatures)
             ? options.examSolvedSignatures.filter((s) => typeof s === 'string' && s)
             : [],
+        examAutoNext: Boolean(options.examAutoNext),
+        examAutoSubmit: Boolean(options.examAutoSubmit),
+        examSubmitRequireNoError: options.examSubmitRequireNoError !== false,
+        examHasDoubtReview: Boolean(options.examHasDoubtReview),
+        examAlreadySubmitted: Boolean(options.examAlreadySubmitted),
+        examAutoEnter: Boolean(options.examAutoEnter),
     };
 
     return `((INITIAL_OPTIONS) => {
@@ -68,7 +74,7 @@ export function buildPageAgentScript(options = {}) {
                 }, timeoutMs)
                 : null;
             hostPending.set(requestId, { resolve, reject, timer });
-            sendToHost({ type, requestId, ...data });
+            sendToHost({ ...data, type, requestId });
         });
     }
 
@@ -84,7 +90,52 @@ export function buildPageAgentScript(options = {}) {
     );
     const OBJECTIVE_KINDS = new Set(['单选题', '多选题', '不定项选择题', '判断题']);
     const BLANK_KINDS = new Set(['填空题']);
-    const kindPattern = /[\\[【](单选题|多选题|不定项选择题|判断题|填空题|简答题|论述题|问答题|名词解释|材料分析题|计算题|主观题|分析题|应用题|辨析题|案例分析题)[\\]】]/;
+    const KIND_ALIAS_MAP = {
+        '单项选择题': '单选题', '单选题': '单选题', '单选': '单选题',
+        '多项选择题': '多选题', '多选题': '多选题', '多选': '多选题',
+        '不定项选择题': '不定项选择题', '不定项选择': '不定项选择题', '不定项': '不定项选择题',
+        '判断题': '判断题', '是非题': '判断题', '判断': '判断题',
+        '填空题': '填空题', '填空': '填空题',
+        '简答题': '简答题', '简答': '简答题', '解答题': '简答题', '解答': '简答题',
+        '问答题': '问答题', '问答': '问答题',
+        '论述题': '论述题', '论述': '论述题',
+        '名词解释': '名词解释',
+        '材料分析题': '材料分析题', '材料分析': '材料分析题', '材料题': '材料分析题',
+        '计算题': '计算题', '计算': '计算题',
+        '主观题': '主观题', '主观': '主观题',
+        '分析题': '分析题', '分析': '分析题',
+        '应用题': '应用题', '应用': '应用题',
+        '辨析题': '辨析题', '辨析': '辨析题',
+        '案例分析题': '案例分析题', '案例分析': '案例分析题', '案例题': '案例分析题',
+        '综合题': '主观题', '综合': '主观题',
+        '阅读理解': '主观题', '完形填空': '主观题',
+        '翻译题': '主观题', '写作题': '主观题', '作文': '主观题', '编程题': '主观题', '操作题': '主观题',
+    };
+    const TYPE_CODE_MAP = {
+        '0': '单选题', '1': '多选题', '2': '填空题', '3': '判断题',
+        '4': '简答题', '5': '名词解释', '6': '论述题', '7': '计算题',
+        '14': '主观题', '15': '主观题',
+    };
+    const normalizeQuestionKind = (raw) => {
+        const key = clean(raw).replace(/[\\s:：,，.。()（）\\[\\]【】]/g, '');
+        if (!key) return '';
+        if (KIND_ALIAS_MAP[key]) return KIND_ALIAS_MAP[key];
+        if (TYPE_CODE_MAP[key]) return TYPE_CODE_MAP[key];
+        return '';
+    };
+    const RAW_KIND_ALTERNATIVES = Object.keys(KIND_ALIAS_MAP).sort((a, b) => b.length - a.length).join('|');
+    const kindPattern = new RegExp(
+        '[\\\\[【(（]\\\\s*(' + RAW_KIND_ALTERNATIVES + ')(?:\\\\s*[,，:：;；/\\\\s][^\\\\]】)）]{0,24})?\\\\s*[\\\\]】)）]',
+    );
+    const extractNormalizedKind = (text) => {
+        const m = clean(text).match(kindPattern);
+        return m ? normalizeQuestionKind(m[1]) : '';
+    };
+    const stripTitleMeta = (str) => clean(str)
+        .replace(/^\\d+\\s*[.、．]?\\s*/, '')
+        .replace(kindPattern, '')
+        .replace(/^\\s*[（(]\\s*(?:共\\s*\\d+\\s*题[,，]?\\s*)?[\\d.]+\\s*分?\\s*[)）]\\s*/, '')
+        .trim();
     const isMultiKind = (kind) => kind === '多选题' || kind === '不定项选择题';
     const isChapterTestTitle = (title) => /^(?:章节测验|章节测试|随堂测验|随堂测试|课后测验|课后测试|单元测验|单元测试|小节测验|小节测试)$/.test(clean(title));
 
@@ -262,7 +313,7 @@ export function buildPageAgentScript(options = {}) {
     }
 
     function detectQuizGradeText() {
-        for (const doc of courseDocuments()) {
+        for (const doc of quizContentDocuments()) {
             const text = clean(doc.body?.innerText);
             const match = text.match(/本次成绩\\s*\\d+(?:\\.\\d+)?\\s*分/);
             if (match) return match[0];
@@ -306,6 +357,71 @@ export function buildPageAgentScript(options = {}) {
             || findButton(doc, '提交测验')
             || findButton(doc, '提交作业')
             || findButton(doc, '提交答卷');
+    }
+
+    function isButtonDisabled(el) {
+        if (!el) return true;
+        if (el.disabled) return true;
+        if (el.getAttribute?.('aria-disabled') === 'true') return true;
+        if (/\\b(disabled|disable|forbid|unavailable|grayBtn|greyBtn)\\b/i.test(el.className || '')) return true;
+        return false;
+    }
+
+    function findExamNextButton() {
+        const labels = ['下一题', '保存并下一题', '进入下一题', '下一页', '下一屏', '下页', '下一步'];
+        const badLabelRe = /上一|返回|交卷|提交|重做|目录|下一节/;
+        for (const doc of courseDocuments()) {
+            for (const label of labels) {
+                const btn = findButton(doc, label);
+                if (btn && !isButtonDisabled(btn) && !badLabelRe.test(clean(btn.innerText || btn.value))) {
+                    return btn;
+                }
+            }
+            const known = Array.from(doc.querySelectorAll('.saveNextBtn, .nextTopic, .nextQuestion, a[onclick*="nextQuestion"], a[onclick*="getTheNextQuestion"], a[onclick*="nextPage"], .nextPage, #nextBtn'))
+                .find((el) => {
+                    if (!visible(el) || isButtonDisabled(el)) return false;
+                    const txt = clean(el.innerText || el.value || el.title);
+                    if (badLabelRe.test(txt)) return false;
+                    return !txt || /下|next/i.test(txt);
+                });
+            if (known) return known;
+        }
+        return null;
+    }
+
+    function findExamSubmitButton(doc) {
+        if (!doc) return null;
+        const labels = ['交卷', '提交试卷', '我要交卷', '完成交卷', '交卷完成', '确认交卷', '提交答卷', '提交测验', '提交作业', '提交'];
+        for (const label of labels) {
+            const btn = findButton(doc, label);
+            if (btn && !isButtonDisabled(btn)) return btn;
+        }
+        const fallback = Array.from(doc.querySelectorAll('#topSubmit, .subBtn, .submitTest, a[onclick*="submitWork"], a[onclick*="btnBlueSubmit"]'))
+            .find((el) => {
+                if (!visible(el) || isButtonDisabled(el)) return false;
+                const txt = clean(el.innerText || el.value || el.title);
+                if (/已交卷|暂存|保存草稿/.test(txt)) return false;
+                return /交卷|提交/.test(txt);
+            });
+        return fallback || null;
+    }
+
+    function isExamSubmittedPage() {
+        for (const doc of courseDocuments()) {
+            try {
+                const href = String(doc.location?.href || '');
+                if (!/(?:\\/(?:exam|exam-ans|mooc-ans|mooc2-ans)\\b|reVersionTest|doExam|testStart|allPaper)/i.test(href)) continue;
+                if (findExamSubmitButton(doc)) continue;
+                const text = clean(doc.body?.innerText);
+                if (!text) continue;
+                if (/已交卷|交卷成功|试卷已提交|考试已结束|本次考试已完成|本次成绩\\s*\\d+(?:\\.\\d+)?\\s*分|待(?:教师)?批阅|等待教师批阅/.test(text)) {
+                    return true;
+                }
+            } catch {
+                // ignore cross-origin
+            }
+        }
+        return false;
     }
 
     function inspectQuizFrameReadiness() {
@@ -499,8 +615,8 @@ export function buildPageAgentScript(options = {}) {
         for (const doc of courseDocuments()) {
             try {
                 const href = String(doc.location?.href || '');
-                if (!/\\/(exam|exam-ans|mooc-ans|mooc2-ans)\\b/i.test(href)) continue;
-                if (doc.querySelectorAll('.questionLi, .TiMu, .singleQuesId, .question-card, [data-qid]').length > 0) return true;
+                if (!/(?:\\/(?:exam|exam-ans|mooc-ans|mooc2-ans)\\b|reVersionTest|doExam|testStart|allPaper)/i.test(href)) continue;
+                if (doc.querySelectorAll('.questionLi, .TiMu, .singleQuesId, .question-card, [data-qid], #submitTest').length > 0) return true;
             } catch {
                 // 跨域 iframe：location 不可读，跳过
                 continue;
@@ -529,7 +645,10 @@ export function buildPageAgentScript(options = {}) {
                 target = parent;
                 if (clean(target.innerText).length > raw.length) break;
             }
-            const text = clean(target.innerText).replace(new RegExp('^' + letter + '[.、．]?\\\\s*'), '');
+            let text = clean(target.innerText).replace(new RegExp('^' + letter + '[.、．]?\\\\s*'), '');
+            if (!text && target.querySelector('img[src]')) {
+                text = '[图片选项]';
+            }
             if (text) found.set(letter, { letter, text, element: target });
         }
         if (found.size < 2 && kind === '判断题') {
@@ -557,16 +676,52 @@ export function buildPageAgentScript(options = {}) {
     function editableFields(card) {
         const fields = [];
         const usedTextareas = new Set();
+        const usedPreviewDivs = new Set();
         const usedRoots = [];
 
         const isInsideUsedRoot = (el) => usedRoots.some((r) => r && r.contains(el));
         const isCollapsedAnswerEditor = (el) => {
             if (!visible(card)) return false;
-            const host = el.closest('.blankItemInp, .blankItemDiv, .stem_answer, .Sub_editor');
+            const host = el.closest('.blankItemInp, .blankItemDiv, .stem_answer, .Sub_editor, .Answer');
             if (host && visible(host)) return true;
             const hiddenWrap = el.closest('.textDIV, .divText');
-            if (hiddenWrap && card.contains(hiddenWrap) && visible(hiddenWrap.parentElement)) return true;
+            if (hiddenWrap && card.contains(hiddenWrap) && (visible(hiddenWrap.parentElement) || visible(card))) return true;
             return false;
+        };
+        const findBlankPreview = (anchorNode) => {
+            const tightWrap = anchorNode.closest('.blankItemInp, .blankItemDiv, .divText, .Sub_editor');
+            if (tightWrap) {
+                for (const el of tightWrap.querySelectorAll('.InpDIV, [id^="inpDiv"]')) {
+                    if (!usedPreviewDivs.has(el)) {
+                        usedPreviewDivs.add(el);
+                        return { blankWrap: tightWrap, previewDiv: el };
+                    }
+                }
+                return { blankWrap: tightWrap, previewDiv: null };
+            }
+            const textDiv = anchorNode.closest('.textDIV');
+            if (textDiv) {
+                let sib = textDiv.previousElementSibling;
+                while (sib) {
+                    const hit = sib.matches?.('.InpDIV, [id^="inpDiv"]') ? sib : sib.querySelector?.('.InpDIV, [id^="inpDiv"]');
+                    if (hit && !usedPreviewDivs.has(hit)) {
+                        usedPreviewDivs.add(hit);
+                        return { blankWrap: textDiv.parentElement, previewDiv: hit };
+                    }
+                    sib = sib.previousElementSibling;
+                }
+            }
+            const outerWrap = anchorNode.closest('.textDIV')?.parentElement || anchorNode.closest('.Answer') || null;
+            if (outerWrap) {
+                for (const el of outerWrap.querySelectorAll('.InpDIV, [id^="inpDiv"]')) {
+                    if (!usedPreviewDivs.has(el)) {
+                        usedPreviewDivs.add(el);
+                        return { blankWrap: outerWrap, previewDiv: el };
+                    }
+                }
+                return { blankWrap: outerWrap, previewDiv: null };
+            }
+            return { blankWrap: null, previewDiv: null };
         };
 
         // 1. 优先识别 UEditor 富文本编辑器（含学习通新版填空题默认折叠在 display:none 的 .textDIV 内的编辑器）
@@ -595,10 +750,7 @@ export function buildPageAgentScript(options = {}) {
             }
             if (textarea) usedTextareas.add(textarea);
             usedRoots.push(editorRoot);
-            const blankWrap = iframe.closest('.blankItemInp, .blankItemDiv')
-                || iframe.closest('.textDIV, .divText')?.parentElement
-                || null;
-            const previewDiv = blankWrap ? blankWrap.querySelector('.InpDIV, [id^="inpDiv"]') : null;
+            const { blankWrap, previewDiv } = findBlankPreview(iframe);
             fields.push({
                 kind: 'ueditor',
                 iframe,
@@ -609,15 +761,12 @@ export function buildPageAgentScript(options = {}) {
             });
         }
 
-        // 1.5 兜底识别尚未挂载 iframe 的折叠填空/主观题隐藏 textarea（如 answerEditor* 懒加载形态）
-        for (const ta of card.querySelectorAll('textarea[id^="answerEditor"], textarea[name^="answerEditor"], .blankItemInp textarea[id^="answer"], .blankItemDiv textarea[id^="answer"]')) {
+        // 1.5 兜底识别尚未挂载 iframe 的折叠填空/主观题隐藏 textarea（如 answerEditor* 懒加载或 .textDIV/.Answer 形态）
+        for (const ta of card.querySelectorAll('textarea[id^="answerEditor"], textarea[name^="answerEditor"], .blankItemInp textarea, .blankItemDiv textarea, .divText textarea, .textDIV textarea, .Answer textarea, .Sub_editor textarea, .stem_answer textarea[id*="answer"], .stem_answer textarea[name*="answer"]')) {
             if (usedTextareas.has(ta) || isInsideUsedRoot(ta) || ta.disabled || ta.readOnly) continue;
             if (!isCollapsedAnswerEditor(ta)) continue;
             usedTextareas.add(ta);
-            const blankWrap = ta.closest('.blankItemInp, .blankItemDiv')
-                || ta.closest('.textDIV, .divText')?.parentElement
-                || null;
-            const previewDiv = blankWrap ? blankWrap.querySelector('.InpDIV, [id^="inpDiv"]') : null;
+            const { blankWrap, previewDiv } = findBlankPreview(ta);
             fields.push({
                 kind: 'ueditor',
                 iframe: null,
@@ -643,9 +792,11 @@ export function buildPageAgentScript(options = {}) {
             });
         }
 
-        // 3. 独立的 contenteditable 富文本块
-        for (const el of card.querySelectorAll('[contenteditable="true"]')) {
-            if (!visible(el) || isInsideUsedRoot(el)) continue;
+        // 3. 独立的 contenteditable 富文本块或可编辑预览区（排除已被 ueditor 绑定的 previewDiv）
+        for (const el of card.querySelectorAll('[contenteditable="true"], .InpDIV, [id^="inpDiv"]')) {
+            if (!visible(el) || isInsideUsedRoot(el) || usedPreviewDivs.has(el)) continue;
+            if (!el.matches('[contenteditable="true"]') && el.querySelector('[contenteditable="true"]')) continue;
+            usedPreviewDivs.add(el);
             fields.push({
                 kind: 'contenteditable',
                 element: el,
@@ -704,8 +855,34 @@ export function buildPageAgentScript(options = {}) {
             if (forId && el.ownerDocument?.getElementById(forId)?.checked) return true;
         }
         if (el.getAttribute('aria-checked') === 'true') return true;
-        if (/\\b(check_answer|check_answer_dx|checked|selected|cur)\\b/i.test(el.className || '')) return true;
-        if (el.querySelector('.check_answer, .check_answer_dx, .checked, .selected, [aria-checked="true"]')) return true;
+        if (/\\b(check_answer|check_answer_dx|checked|selected|cur|active|choose)\\b/i.test(el.className || '')) return true;
+        if (el.querySelector('.check_answer, .check_answer_dx, .checked, .selected, .cur, [aria-checked="true"]')) return true;
+        return false;
+    }
+
+    function stripEditorPlaceholder(str) {
+        const t = clean(str);
+        if (/^(?:请输入答案|请作答|点击输入答案|请输入内容|请填写答案)[。.]?$/.test(t)) return '';
+        return t;
+    }
+
+    function stripEditorHtmlText(raw) {
+        return stripEditorPlaceholder(
+            String(raw || '')
+                .replace(/<[^>]+>/g, ' ')
+                .replace(/&nbsp;/gi, ' '),
+        );
+    }
+
+    function hasEditableFieldMedia(field) {
+        if (!field) return false;
+        const mediaSel = 'img[src], canvas, svg, audio, video';
+        try {
+            if (field.iframe?.contentDocument?.body?.querySelector?.(mediaSel)) return true;
+        } catch { /* ignore */ }
+        if (field.previewDiv?.querySelector?.(mediaSel)) return true;
+        if (field.element?.querySelector?.(mediaSel)) return true;
+        if (/<(?:img|svg|canvas|audio|video)\\b/i.test(String(field.textarea?.value || ''))) return true;
         return false;
     }
 
@@ -714,20 +891,18 @@ export function buildPageAgentScript(options = {}) {
         if (field.kind === 'ueditor') {
             let bodyText = '';
             try {
-                bodyText = clean(field.iframe?.contentDocument?.body?.innerText || field.iframe?.contentDocument?.body?.textContent);
+                bodyText = stripEditorPlaceholder(field.iframe?.contentDocument?.body?.innerText || field.iframe?.contentDocument?.body?.textContent);
             } catch { /* ignore */ }
-            const rawTa = String(field.textarea?.value || '')
-                .replace(/<[^>]+>/g, ' ')
-                .replace(/&nbsp;/gi, ' ');
-            const taText = clean(rawTa);
-            const previewText = clean(field.previewDiv?.innerText || field.previewDiv?.textContent || '');
-            return bodyText || taText || previewText;
+            const taText = stripEditorHtmlText(field.textarea?.value || '');
+            const previewText = stripEditorPlaceholder(field.previewDiv?.innerText || field.previewDiv?.textContent || '');
+            return bodyText || taText || previewText || (hasEditableFieldMedia(field) ? '[图片/附件草稿]' : '');
         }
         if (field.kind === 'input' || field.kind === 'textarea') {
             return clean(field.element?.value || '');
         }
         if (field.kind === 'contenteditable') {
-            return clean(field.element?.innerText || field.element?.textContent || '');
+            return stripEditorPlaceholder(field.element?.innerText || field.element?.textContent || '')
+                || (hasEditableFieldMedia(field) ? '[图片/附件草稿]' : '');
         }
         return '';
     }
@@ -770,7 +945,7 @@ export function buildPageAgentScript(options = {}) {
             }
             try {
                 const body = field.iframe?.contentDocument?.body;
-                if (body && !clean(body.innerText || body.textContent)) {
+                if (body && !stripEditorPlaceholder(body.innerText || body.textContent)) {
                     body.innerHTML = html;
                     body.dispatchEvent(new Event('input', { bubbles: true }));
                     body.dispatchEvent(new Event('keyup', { bubbles: true }));
@@ -779,11 +954,24 @@ export function buildPageAgentScript(options = {}) {
             } catch {
                 // ignore cross-origin
             }
-            if (field.textarea && !clean(field.textarea.value || '')) {
+            if (field.textarea && !stripEditorHtmlText(field.textarea.value || '')) {
                 setNativeInputValue(field.textarea, syncedHtml || html);
             }
-            if (field.previewDiv && !clean(field.previewDiv.innerText || field.previewDiv.textContent || '')) {
+            if (field.previewDiv && !stripEditorPlaceholder(field.previewDiv.innerText || field.previewDiv.textContent || '')) {
                 field.previewDiv.innerHTML = syncedHtml || html;
+                if (field.previewDiv.getAttribute?.('contenteditable') === 'true') {
+                    field.previewDiv.dispatchEvent(new Event('input', { bubbles: true }));
+                    field.previewDiv.dispatchEvent(new Event('change', { bubbles: true }));
+                    field.previewDiv.dispatchEvent(new Event('blur', { bubbles: true }));
+                }
+            }
+            if (field.iframe || field.textarea) {
+                let bodyTextAfter = '';
+                try {
+                    bodyTextAfter = stripEditorPlaceholder(field.iframe?.contentDocument?.body?.innerText || field.iframe?.contentDocument?.body?.textContent);
+                } catch { /* ignore */ }
+                const taTextAfter = stripEditorHtmlText(field.textarea?.value || '');
+                return Boolean(bodyTextAfter || taTextAfter);
             }
             return Boolean(readEditableFieldText(field));
         }
@@ -805,41 +993,328 @@ export function buildPageAgentScript(options = {}) {
 
     function extractNonObjectiveTitle(card, anchorEl) {
         const clone = card.cloneNode(true);
-        for (const junk of clone.querySelectorAll('.edui-editor, .edui-default, .stem_answer, .divText, .textDIV, .blankItemDiv, .Zy_ulTk, .answer_p, textarea, input, iframe, script, style, [contenteditable="true"]')) {
+        for (const junk of clone.querySelectorAll('.edui-editor, .edui-default, .stem_answer, .Answer, .divText, .textDIV, .blankItemDiv, .blankItemInp, .InpDIV, .Zy_ulTk, .answer_p, textarea, input, iframe, script, style, [contenteditable="true"]')) {
             junk.remove();
         }
         let text = clean(clone.innerText || clone.textContent);
         const firstBlankPos = text.search(/第\\s*1\\s*空/);
         if (firstBlankPos > 0) text = text.slice(0, firstBlankPos);
-        text = text
-            .replace(/^\\d+\\s*[.、．]?\\s*/, '')
-            .replace(kindPattern, '')
+        text = stripTitleMeta(text)
             .replace(/请输入答案.*$/, '')
             .trim();
         if (!text && anchorEl) {
-            text = clean(anchorEl.innerText || anchorEl.textContent)
-                .replace(/^\\d+\\s*[.、．]?\\s*/, '')
-                .replace(kindPattern, '')
-                .trim();
+            text = stripTitleMeta(anchorEl.innerText || anchorEl.textContent);
+        }
+        if (!text && cardHasContentImage(card)) {
+            text = '[图片题干]';
         }
         return text;
     }
 
-    function extractQuestions() {
+    const UPLOAD_STEM_HINT_RE = /上传|附件|提交文件|上交文件|图纸|拍照上传|绘[制图]|作图|AutoCAD|\\bCAD\\b|压缩包|\\.(?:dwg|dxf|docx?|xlsx?|pdf|zip|rar|7z|py|java|cpp|c|html|png|jpe?g)\\b/i;
+    const UPLOAD_BTN_TEXT_RE = /添加附件|上传附件|上传文件|上传图片|上传图纸|选择文件|上传答案|上传作业|本地上传|点击上传/i;
+    const MATERIAL_FILE_EXT_RE = /\\.(?:xlsx?|docx?|pdf|txt|csv|tsv|md|json|py|c|cpp|h|java|js|html|zip|rar|7z|dxf|dwg)(?:[?#]|$)/i;
+
+    function detectUploadedAttachments(card) {
+        if (!card) return [];
+        const names = [];
+        const seen = new Set();
+        const pushName = (n) => {
+            const c = clean(n);
+            if (!c || c.length > 160 || seen.has(c)) return;
+            if (/^(?:添加附件|上传附件|上传文件|选择文件|上传图片|删除|预览|下载)$/.test(c)) return;
+            seen.add(c);
+            names.push(c);
+        };
+        for (const inp of card.querySelectorAll('input[type="file"]')) {
+            if (inp.files && inp.files.length > 0) {
+                for (const f of inp.files) pushName(f.name);
+            }
+        }
+        const isLikelyUploadedFileName = (text) => {
+            const c = clean(text);
+            if (!c || c.length > 160) return false;
+            if (/支持|格式|大小|不超过|限制|点击上传|选择文件|请上传|允许上传|附件要求|上传说明/.test(c)) return false;
+            return MATERIAL_FILE_EXT_RE.test(c) || /[a-zA-Z0-9_\\u4e00-\\u9fa5-]\\.[a-zA-Z][a-zA-Z0-9]{1,4}(?:$|\\s|\\)|）)/.test(c);
+        };
+        const explicitItemSel = '.file-item, .fileItem, .attachItem, .attach-item, [data-filename], [data-name], a[download], a[href*="download"], a[href*="ananas"]';
+        const attachListAreas = Array.from(card.querySelectorAll(
+            '.attachList, .fileList, .upload_list, .file-list, .answerAttach, [class*="attachList"], [class*="fileList"], [class*="uploadList"]',
+        ));
+        for (const area of attachListAreas) {
+            for (const item of area.querySelectorAll('li, ' + explicitItemSel)) {
+                if (!visible(item)) continue;
+                const candidate = item.getAttribute?.('data-filename')
+                    || item.getAttribute?.('data-name')
+                    || item.getAttribute?.('title')
+                    || clean(item.innerText || item.textContent);
+                if (candidate && isLikelyUploadedFileName(candidate)) {
+                    pushName(candidate.replace(/\\s*(?:删除|移除|预览|下载)\\s*$/g, ''));
+                }
+            }
+        }
+        const answerAreas = Array.from(card.querySelectorAll('.stem_answer, .Answer'));
+        for (const area of answerAreas) {
+            for (const item of area.querySelectorAll(explicitItemSel)) {
+                if (!visible(item)) continue;
+                const candidate = item.getAttribute?.('data-filename')
+                    || item.getAttribute?.('data-name')
+                    || item.getAttribute?.('title')
+                    || clean(item.innerText || item.textContent);
+                if (candidate && isLikelyUploadedFileName(candidate)) {
+                    pushName(candidate.replace(/\\s*(?:删除|移除|预览|下载)\\s*$/g, ''));
+                }
+            }
+        }
+        return names;
+    }
+
+    function extractCardMaterialLinks(card, doc) {
+        if (!card) return [];
+        const links = [];
+        const seen = new Set();
+        const stemRoot = card.querySelector('.mark_name, .Zy_TItle, .stem_title, .question-title, .qtContent') || card;
+        const baseHref = doc?.baseURI || doc?.location?.href || location.href;
+        for (const a of stemRoot.querySelectorAll('a[href], [data-url], [data-href]')) {
+            if (a.closest('.stem_answer, .Answer, .divText, .edui-editor, .attachList, .fileList')) continue;
+            const rawHref = a.getAttribute('href') || a.getAttribute('data-url') || a.getAttribute('data-href') || '';
+            if (!rawHref || /^(?:javascript:|#|mailto:)/i.test(rawHref.trim())) continue;
+            let absUrl = '';
+            try { absUrl = new URL(rawHref.trim(), baseHref).href; } catch { continue; }
+            if (!/^https?:\\/\\//i.test(absUrl) || seen.has(absUrl)) continue;
+            const label = clean(a.getAttribute('download') || a.getAttribute('title') || a.innerText || a.textContent);
+            const looksLikeFile = MATERIAL_FILE_EXT_RE.test(absUrl)
+                || MATERIAL_FILE_EXT_RE.test(label)
+                || /download|ananas\\/file|cloud\\.chaoxing\\.com|objectid=/i.test(absUrl);
+            if (!looksLikeFile) continue;
+            seen.add(absUrl);
+            let name = label;
+            if (!name || !/\\.[a-z0-9]{1,6}$/i.test(name)) {
+                try {
+                    const seg = decodeURIComponent(new URL(absUrl).pathname.split('/').pop() || '');
+                    if (seg && seg.includes('.')) name = seg;
+                } catch { /* ignore */ }
+            }
+            links.push({ name: name || 'material', url: absUrl });
+            if (links.length >= 5) break;
+        }
+        return links;
+    }
+
+    function detectCardUploadInfo(card, doc, titleText = '') {
+        if (!card) {
+            return {
+                hasUploadControl: false,
+                hasStandaloneUpload: false,
+                stemAsksUpload: false,
+                acceptExts: [],
+                uploadHints: '',
+                uploadedNames: [],
+                materialLinks: [],
+            };
+        }
+        const fileInputs = Array.from(card.querySelectorAll('input[type="file"]'))
+            .filter((inp) => !inp.disabled && !inp.closest('.edui-toolbar, .edui-dialog'));
+        const uploadButtons = Array.from(card.querySelectorAll(
+            'button, a, label, span, div, [role="button"], .addAttach, .uploadBtn, .webuploader-pick',
+        )).filter((el) => {
+            if (!visible(el) || el.closest('.edui-toolbar, .edui-dialog')) return false;
+            if (el.children.length > 3) return false;
+            const txt = clean(el.innerText || el.textContent || el.getAttribute('title') || el.getAttribute('aria-label'));
+            if (UPLOAD_BTN_TEXT_RE.test(txt) && txt.length <= 28) return true;
+            const cls = String(el.className || '');
+            return /\\b(addAttach|uploadBtn|webuploader-pick|add-attach|upload-attach|exam-upload)\\b/i.test(cls);
+        });
+        const hasStandaloneUpload = fileInputs.length > 0 || uploadButtons.length > 0;
+        const hasUeditorAttach = Boolean(card.querySelector('.edui-for-attachment, .edui-for-insertimage, .edui-for-simpleupload'));
+        const hasUploadControl = hasStandaloneUpload || hasUeditorAttach;
+
+        const acceptSet = new Set();
+        for (const inp of fileInputs) {
+            const acc = String(inp.getAttribute('accept') || '');
+            for (const tok of acc.split(/[,\\s]+/)) {
+                const c = tok.trim().toLowerCase();
+                if (c) acceptSet.add(c);
+            }
+        }
+        const fullText = clean(titleText || card.innerText || '');
+        const extMatches = fullText.match(/\\.(?:dwg|dxf|docx?|xlsx?|pdf|zip|rar|py|java|cpp|c|html|png|jpe?g)\\b/gi) || [];
+        for (const m of extMatches) acceptSet.add(m.toLowerCase());
+
+        const hintParts = [];
+        for (const btn of uploadButtons.slice(0, 3)) {
+            const t = clean(btn.innerText || btn.textContent || btn.getAttribute('title'));
+            if (t) hintParts.push(t);
+        }
+        const uploadedNames = detectUploadedAttachments(card);
+        const materialLinks = extractCardMaterialLinks(card, doc);
+        const stemAsksUpload = UPLOAD_STEM_HINT_RE.test(fullText) || materialLinks.length > 0;
+
+        return {
+            hasUploadControl,
+            hasStandaloneUpload,
+            stemAsksUpload,
+            acceptExts: Array.from(acceptSet).slice(0, 12),
+            uploadHints: hintParts.join(' / ').slice(0, 120),
+            uploadedNames,
+            materialLinks,
+        };
+    }
+
+    function detectCardQuestionKind(card) {
+        if (!card) return '';
+        const headEl = card.querySelector('.mark_name, .Zy_TItle, .stem_title, .question-title, .colorShallow, h3, h4');
+        const headKind = extractNormalizedKind(headEl?.innerText || '')
+            || extractNormalizedKind(card.innerText || '');
+        if (headKind) return headKind;
+
+        const attrCandidates = [
+            card.getAttribute?.('typename'),
+            card.getAttribute?.('data-typename'),
+            card.getAttribute?.('qtype'),
+            card.getAttribute?.('data-type'),
+            card.getAttribute?.('type'),
+        ];
+        for (const holder of card.querySelectorAll('[typename], [qtype], [data-typename]')) {
+            attrCandidates.push(
+                holder.getAttribute('typename'),
+                holder.getAttribute('qtype'),
+                holder.getAttribute('data-typename'),
+            );
+        }
+        for (const rawAttr of attrCandidates) {
+            const norm = normalizeQuestionKind(rawAttr);
+            if (norm) return norm;
+        }
+
+        // 查找分组大标题（如 “一、单选题（共20题，40分）”）
+        const sectionAliasRe = new RegExp('(' + RAW_KIND_ALTERNATIVES + ')');
+        let probe = card;
+        for (let up = 0; up < 4 && probe; up++, probe = probe.parentElement) {
+            let sib = probe.previousElementSibling;
+            let hops = 0;
+            while (sib && hops < 4) {
+                if (sib.matches('h2, h3, .type_tit, .exam_type, .topicType, .mark_title, .tit')) {
+                    const secKind = normalizeQuestionKind(clean(sib.innerText).match(sectionAliasRe)?.[1] || '');
+                    if (secKind) return secKind;
+                    break;
+                }
+                sib = sib.previousElementSibling;
+                hops++;
+            }
+            const groupHead = probe.querySelector?.(':scope > h2, :scope > .type_tit, :scope > .exam_type, :scope > .topicType');
+            if (groupHead) {
+                const secKind = normalizeQuestionKind(clean(groupHead.innerText).match(sectionAliasRe)?.[1] || '');
+                if (secKind) return secKind;
+            }
+        }
+
+        // DOM 控件结构兜底推断（兼容完全无文字题型标签的试卷）
+        const fields = editableFields(card);
+        if (fields.length > 0) {
+            const isLikelyBlank = fields.length > 1
+                || Boolean(card.querySelector('.blankItemDiv, .blankItemInp, input[type="text"], .InpDIV'))
+                || /_{2,}|（\\s*）|\\(\\s*\\)/.test(clean(headEl?.innerText || ''));
+            return isLikelyBlank ? '填空题' : '简答题';
+        }
+        const tfOpts = optionElements(card, '判断题');
+        if (tfOpts.length === 2 && tfOpts.every((o) => /^(对|错|正确|错误|true|false)$/i.test(clean(o.text)))) {
+            return '判断题';
+        }
+        if (card.querySelector('input[type="checkbox"], .num_option_dx, .check_answer_dx')) {
+            return '多选题';
+        }
+        if (optionElements(card, '单选题').length >= 2) {
+            return '单选题';
+        }
+        if (detectCardUploadInfo(card, card.ownerDocument).hasStandaloneUpload) {
+            return '操作题';
+        }
+        return '';
+    }
+
+    function extractObjectiveTitle(card, fallbackNode) {
+        const stemEl = card.querySelector('.mark_name, .Zy_TItle, .stem_title, .question-title');
+        if (stemEl && !stemEl.querySelector('.stem_answer, .Zy_ulTop, .answerBg')) {
+            const title = stripTitleMeta(stemEl.innerText || stemEl.textContent);
+            if (title) return title;
+        }
+        const full = card.innerText || '';
+        let firstOption = full.search(/(?:^|\\n)\\s*A\\s*(?:[.、．]|\\n|$)/);
+        if (firstOption < 0) {
+            firstOption = full.search(/(?:^|\\n)\\s*(?:对|正确)(?:\\s|$)/);
+        }
+        const title = stripTitleMeta(firstOption >= 0 ? full.slice(0, firstOption) : (fallbackNode?.innerText || full));
+        if (!title && cardHasContentImage(card)) return '[图片题干]';
+        return title;
+    }
+
+    function extractQuestions(targetDocs = null) {
         const questions = [];
-        for (const doc of courseDocuments()) {
+        const docsToScan = Array.isArray(targetDocs) && targetDocs.length ? targetDocs : courseDocuments();
+        for (const doc of docsToScan) {
             if (!doc.body) continue;
-            const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
             const seenCards = new Set();
+            const isInsideSeenCard = (el) => {
+                for (const sc of seenCards) {
+                    if (sc === el || sc.contains(el)) return true;
+                }
+                return false;
+            };
+
+            // Pass 1：结构化题目容器提取（适配学习通考试 reVersionTestStartNew / mooc2-ans / 整卷及标准测验）
+            const cardCandidates = Array.from(doc.querySelectorAll('.questionLi, .singleQuesId, .TiMu, .question-card, [data-qid]'))
+                .filter((el) => visible(el));
+            const outermostCards = cardCandidates.filter(
+                (el) => !cardCandidates.some((other) => other !== el && other.contains(el)),
+            );
+            for (const card of outermostCards) {
+                if (seenCards.has(card)) continue;
+                const kind = detectCardQuestionKind(card);
+                if (!kind) continue;
+
+                if (OBJECTIVE_KINDS.has(kind)) {
+                    const options = optionElements(card, kind);
+                    if (options.length < 2 || options.length > 8) continue;
+                    const title = extractObjectiveTitle(card, null);
+                    if (!title || title.length > 2000 || options.some((option) => !option.text || option.text.length > 1000)) continue;
+                    seenCards.add(card);
+                    questions.push({ kind, category: 'objective', title, options, fields: [], card, doc });
+                } else {
+                    const fields = editableFields(card);
+                    const title = extractNonObjectiveTitle(card, card.querySelector('.mark_name, .Zy_TItle, h3, h4'));
+                    const uploadInfo = detectCardUploadInfo(card, doc, title);
+                    if (!fields.length && !uploadInfo.hasStandaloneUpload) continue;
+                    if (!title || title.length > 2000) continue;
+                    seenCards.add(card);
+                    const category = !fields.length
+                        ? 'upload'
+                        : (BLANK_KINDS.has(kind) ? 'blank' : 'subjective');
+                    questions.push({
+                        kind: kind || (category === 'upload' ? '操作题' : '简答题'),
+                        category,
+                        title,
+                        options: [],
+                        fields: category === 'upload' ? [] : (category === 'blank' ? fields.slice(0, 20) : [fields[0]]),
+                        uploadInfo,
+                        card,
+                        doc,
+                    });
+                }
+            }
+
+            // Pass 2：文本节点兜底扫描（兼容无标准外层容器的页面）
+            const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
             let node;
             while ((node = walker.nextNode())) {
-                const kind = clean(node.textContent).match(kindPattern)?.[1];
-                if (!kind || !visible(node.parentElement)) continue;
+                const kind = extractNormalizedKind(node.textContent);
+                if (!kind || !visible(node.parentElement) || isInsideSeenCard(node.parentElement)) continue;
 
                 if (OBJECTIVE_KINDS.has(kind)) {
                     let card = node.parentElement;
                     let options = [];
                     for (let depth = 0; card && depth < 9; depth++, card = card.parentElement) {
+                        if (seenCards.has(card) || isInsideSeenCard(card)) { card = null; break; }
                         const cardText = clean(card.innerText);
                         const kinds = cardText.match(new RegExp(kindPattern.source, 'g')) || [];
                         if (kinds.length > 1) break;
@@ -848,13 +1323,7 @@ export function buildPageAgentScript(options = {}) {
                     }
                     if (!card || options.length < 2 || options.length > 8 || seenCards.has(card)) continue;
                     seenCards.add(card);
-                    const full = card.innerText || '';
-                    let firstOption = full.search(/(?:^|\\n)\\s*A\\s*(?:[.、．]|\\S)/);
-                    if (firstOption < 0 && kind === '判断题') {
-                        firstOption = full.search(/(?:^|\\n)\\s*(?:对|正确)(?:\\s|$)/);
-                    }
-                    const title = clean(firstOption >= 0 ? full.slice(0, firstOption) : (node.parentElement.innerText || full))
-                        .replace(/^\\d+\\s*[.、．]?\\s*/, '').replace(kindPattern, '').trim();
+                    const title = extractObjectiveTitle(card, node.parentElement);
                     if (!title || title.length > 2000 || options.some((option) => !option.text || option.text.length > 1000)) continue;
                     questions.push({ kind, category: 'objective', title, options, fields: [], card, doc });
                 } else {
@@ -862,7 +1331,9 @@ export function buildPageAgentScript(options = {}) {
                     let card = node.parentElement;
                     let bestCard = null;
                     let bestFields = [];
+                    let bestUploadCard = null;
                     for (let depth = 0; card && card !== doc.body && card.tagName !== 'FORM' && depth < 10; depth++, card = card.parentElement) {
+                        if (seenCards.has(card) || isInsideSeenCard(card)) break;
                         const cardText = clean(card.innerText);
                         const kinds = cardText.match(new RegExp(kindPattern.source, 'g')) || [];
                         if (kinds.length > 1) break;
@@ -870,6 +1341,9 @@ export function buildPageAgentScript(options = {}) {
                         if (fields.length > bestFields.length) {
                             bestCard = card;
                             bestFields = fields;
+                        }
+                        if (!bestUploadCard && detectCardUploadInfo(card, doc).hasStandaloneUpload) {
+                            bestUploadCard = card;
                         }
                         if (bestCard && card.matches('.questionLi, .TiMu, .singleQuesId, .question-card, [data-qid]')) {
                             break;
@@ -882,18 +1356,24 @@ export function buildPageAgentScript(options = {}) {
                             if (nextKinds.length > 1 || editableFields(nextParent).length <= bestFields.length) break;
                         }
                     }
-                    if (!bestCard || !bestFields.length || seenCards.has(bestCard)) continue;
-                    seenCards.add(bestCard);
-                    const title = extractNonObjectiveTitle(bestCard, node.parentElement);
+                    const chosenCard = bestCard || bestUploadCard;
+                    if (!chosenCard || seenCards.has(chosenCard)) continue;
+                    const title = extractNonObjectiveTitle(chosenCard, node.parentElement);
                     if (!title || title.length > 2000) continue;
-                    const category = BLANK_KINDS.has(kind) ? 'blank' : 'subjective';
+                    const uploadInfo = detectCardUploadInfo(chosenCard, doc, title);
+                    if (!bestFields.length && !uploadInfo.hasStandaloneUpload) continue;
+                    seenCards.add(chosenCard);
+                    const category = !bestFields.length
+                        ? 'upload'
+                        : (BLANK_KINDS.has(kind) ? 'blank' : 'subjective');
                     questions.push({
                         kind,
                         category,
                         title,
                         options: [],
-                        fields: category === 'blank' ? bestFields.slice(0, 20) : [bestFields[0]],
-                        card: bestCard,
+                        fields: category === 'upload' ? [] : (category === 'blank' ? bestFields.slice(0, 20) : [bestFields[0]]),
+                        uploadInfo,
+                        card: chosenCard,
                         doc,
                     });
                 }
@@ -944,11 +1424,22 @@ export function buildPageAgentScript(options = {}) {
             }
             return { hasDraft: false };
         }
+        if (q.category === 'upload') {
+            const files = detectUploadedAttachments(q.card);
+            if (files.length > 0) {
+                return { hasDraft: true, answer: '已传附件：' + files.join(', '), files };
+            }
+            return { hasDraft: false };
+        }
         const text = readEditableFieldText(q.fields[0]);
-        if (text) {
+        const uploaded = q.uploadInfo?.hasUploadControl ? detectUploadedAttachments(q.card) : [];
+        if (text || uploaded.length > 0) {
+            const combined = uploaded.length > 0
+                ? (text ? (text.slice(0, 48) + ' + 附件:' + uploaded.join(', ')) : ('已传附件：' + uploaded.join(', ')))
+                : (text.length > 80 ? (text.slice(0, 77) + '...') : text);
             return {
                 hasDraft: true,
-                answer: text.length > 80 ? (text.slice(0, 77) + '...') : text,
+                answer: combined,
                 text,
             };
         }
@@ -1018,6 +1509,11 @@ export function buildPageAgentScript(options = {}) {
                 confirmSubjective: INITIAL_OPTIONS.confirmSubjective,
                 osMuted: Boolean(INITIAL_OPTIONS.osMuted),
                 examBatchSize: Math.max(1, Math.min(25, Number(INITIAL_OPTIONS.examBatchSize) || 12)),
+                examAutoNext: Boolean(INITIAL_OPTIONS.examAutoNext),
+                examAutoSubmit: Boolean(INITIAL_OPTIONS.examAutoSubmit),
+                examSubmitRequireNoError: INITIAL_OPTIONS.examSubmitRequireNoError !== false,
+                examHasDoubtReview: Boolean(INITIAL_OPTIONS.examHasDoubtReview),
+                examAutoEnter: Boolean(INITIAL_OPTIONS.examAutoEnter),
             },
             _state: 'idle',
             _manualPaused: false,
@@ -1026,7 +1522,10 @@ export function buildPageAgentScript(options = {}) {
             _completedVideos: new WeakSet(),
             _completedAudio: new WeakSet(),
             _completedDocs: new WeakSet(),
-            _docAudioBusy: false,
+            _forceMutedMedia: new WeakSet(),
+            _videoQuizAttempts: new WeakMap(),
+            _docAudioTaskGen: 0,
+            _navGen: 0,
             _liveTaskBusy: false,
             _pageGuards: null,
             _treeContainerEl: null,
@@ -1040,6 +1539,8 @@ export function buildPageAgentScript(options = {}) {
             _tryTimes: 0,
             _stepSwitchAt: 0,
             _stepSwitchPending: false,
+            _stepSwitchAttempts: 0,
+            _lastStepSwitchKey: '',
             _delayedNextUnitTimer: null,
             _timers: new Set(),
             _playInFlight: false,
@@ -1055,11 +1556,23 @@ export function buildPageAgentScript(options = {}) {
             _activeQuizQuestions: null,
             _videoQuizBusy: false,
             _examSolvedSignatures: new Set(INITIAL_OPTIONS.examSolvedSignatures || []),
+            _examAttachmentCards: new Map(),
             _examBatchBusy: false,
+            _examPollBusy: false,
             _examEnteredOnce: false,
             _examWaitLogged: false,
+            _examEmptyDiagUrl: '',
             _examSeqCounter: 0,
             _examMonitorInterval: null,
+            _examSubmitted: Boolean(INITIAL_OPTIONS.examAlreadySubmitted),
+            _examLastNextClickSig: '',
+            _examLastNextClickAt: 0,
+            _examSameSigClickCount: 0,
+            _examSubmitBlockedWarnedSig: '',
+            _examAutoEnterAttempts: 0,
+            _examAntiCheatBlocked: false,
+            _examPendingUploads: new Set(),
+            _examUploadPauseWarnedSig: '',
             _cellData: {
                 cells: 0,
                 nCells: 0,
@@ -1094,13 +1607,17 @@ export function buildPageAgentScript(options = {}) {
             },
 
             _setState(nextState) {
+                if (stopped) return;
                 this._state = nextState;
                 this._pushTelemetry();
             },
 
             getSnapshot() {
-                try { this._initCellData(true); } catch { /* ignore */ }
-                const video = this._getVideoEl() || (this._activeAudioEl?.isConnected ? this._activeAudioEl : null);
+                const isExam = this.configs.mode === 'exam';
+                if (!isExam) {
+                    try { this._initCellData(true); } catch { /* ignore */ }
+                }
+                const video = isExam ? null : (this._getVideoEl() || (this._activeAudioEl?.isConnected ? this._activeAudioEl : null));
                 const totalUnits = this._cellData.nCells || 0;
                 const completedUnits = this._cellData.completedUnits || 0;
                 const coursePercent = totalUnits > 0
@@ -1111,7 +1628,15 @@ export function buildPageAgentScript(options = {}) {
                     mode: this.configs.mode,
                     state: this._state,
                     stepTitle: this.configs.mode === 'exam'
-                        ? (this._state === 'exam_waiting' ? '等待进入考场' : (this._state === 'exam_ready' ? '等待人工核对交卷' : '考试辅助'))
+                        ? (this._state === 'exam_waiting'
+                            ? '等待进入考场'
+                            : (this._state === 'exam_submitting'
+                                ? '复核达标，自动交卷中'
+                                : (this._state === 'exam_submitted'
+                                    ? '已完成交卷'
+                                    : (this._state === 'exam_ready'
+                                        ? (this.configs.examAutoSubmit ? '当前屏已审核完成' : '等待人工核对交卷')
+                                        : '考试辅助'))))
                         : (this._currentStepTitle() || ''),
                     chapterIndex: this._cellData.currentCellIndex + 1,
                     totalChapters: this._cellData.cells,
@@ -1161,6 +1686,10 @@ export function buildPageAgentScript(options = {}) {
 
             run() {
                 stopped = false;
+                this._navGen++;
+                this._docAudioTaskGen = 0;
+                this._stepSwitchAttempts = 0;
+                this._lastStepSwitchKey = '';
                 this._clearAllTimers();
                 this._playInFlight = false;
                 this._liveTaskBusy = false;
@@ -1170,9 +1699,14 @@ export function buildPageAgentScript(options = {}) {
                 this._tryTimes = 0;
                 this._rateResetCount = 0;
                 this._rateResetWindowStart = 0;
-                try { this._getTreeContainer(); this._initCellData(); } catch (err) { if (this.configs.mode !== 'exam') throw err; }
-                this._videoEl = null;
-                this._getVideoEl();
+                this._videoQuizAttempts = new WeakMap();
+                if (this.configs.mode !== 'exam') {
+                    try { this._getTreeContainer(); this._initCellData(); } catch (err) { throw err; }
+                    this._videoEl = null;
+                    this._getVideoEl();
+                } else {
+                    this._videoEl = null;
+                }
                 this._clearCheckInterval();
                 this._startTelemetry();
                 emitLog('success', '页面控制器已接管（模式：' + (this.configs.mode === 'exam' ? '考试辅助' : this.configs.mode === 'full' ? '完整版 V3+DeepSeek' : 'V3 纯视频模式') + '）');
@@ -1492,10 +2026,32 @@ export function buildPageAgentScript(options = {}) {
 
             async _handleInVideoQuiz(vqEl, video) {
                 if (this._videoQuizBusy || stopped || !vqEl) return;
+                const rawText = clean(vqEl.innerText);
+                let prev = this._videoQuizAttempts.get(vqEl);
+                if (!prev || (rawText && prev.text && prev.text !== rawText)) {
+                    prev = { count: 0, lastAt: 0, alerted: false, text: rawText };
+                }
+                if (prev.count >= 2) {
+                    if (!prev.alerted) {
+                        prev.alerted = true;
+                        this._videoQuizAttempts.set(vqEl, prev);
+                        this._isPlaying = false;
+                        this._clearCheckInterval();
+                        this._setState('stopped');
+                        const msg = '视频中途弹题连续 2 次未能通过，已停止自动重试以防重复消耗 Token，请人工处理后继续';
+                        emitLog('error', msg);
+                        sendToHost({ type: 'alert', alertType: 'pausedOrError', message: msg });
+                    }
+                    return;
+                }
+                if (prev.lastAt > 0 && Date.now() - prev.lastAt < 4000) return;
+                prev.count++;
+                prev.lastAt = Date.now();
+                prev.text = rawText;
+                this._videoQuizAttempts.set(vqEl, prev);
                 this._videoQuizBusy = true;
                 try {
                     const doc = vqEl.ownerDocument;
-                    const rawText = clean(vqEl.innerText);
                     emitLog('info', '检测到视频中途弹题：' + rawText.slice(0, 80));
 
                     const inputs = Array.from(vqEl.querySelectorAll('input[type="radio"], input[type="checkbox"]'));
@@ -1518,7 +2074,7 @@ export function buildPageAgentScript(options = {}) {
                         return { letter, text: txt, input: inp, row };
                     });
 
-                    // 先尝试请求 DeepSeek 作答（若未配置或出错则自动顺序试错，视频弹题支持无限重试）
+                    // 先尝试请求 DeepSeek 作答（若未配置或出错则自动顺序试错，视频弹题支持有限次重试）
                     let triedFirst = [];
                     try {
                         const titleText = rawText.replace(/(?:^|\\s)A[.、．][\\s\\S]*$/, '').replace(/^(True or false|单选题|多选题|判断题)\\s*/i, '').trim() || rawText.slice(0, 200);
@@ -1562,6 +2118,7 @@ export function buildPageAgentScript(options = {}) {
                     };
 
                     if (triedFirst.length && await tryLetters(triedFirst)) {
+                        this._videoQuizAttempts.delete(vqEl);
                         emitLog('success', '视频中途弹题已通过（答案：' + triedFirst.join('') + '），继续播放');
                         this._tryResumePlayback('videoquiz-passed');
                         return;
@@ -1590,14 +2147,27 @@ export function buildPageAgentScript(options = {}) {
                         if (stopped || !visible(vqEl)) break;
                         if (triedFirst.length && cand.join('') === triedFirst.join('')) continue;
                         if (await tryLetters(cand)) {
+                            this._videoQuizAttempts.delete(vqEl);
                             emitLog('success', '视频中途弹题已通过（答案：' + cand.join('') + '），继续播放');
                             this._tryResumePlayback('videoquiz-passed');
                             return;
                         }
                     }
-                    this._tryResumePlayback('videoquiz-resume');
+                    if (!stopped && !visible(vqEl)) {
+                        this._videoQuizAttempts.delete(vqEl);
+                        this._tryResumePlayback('videoquiz-resume');
+                    } else if (!stopped && prev.count >= 2) {
+                        prev.alerted = true;
+                        this._videoQuizAttempts.set(vqEl, prev);
+                        this._isPlaying = false;
+                        this._clearCheckInterval();
+                        this._setState('stopped');
+                        const msg = '视频中途弹题未能自动关闭，已暂停以防无限重试，请人工处理后继续';
+                        emitLog('error', msg);
+                        sendToHost({ type: 'alert', alertType: 'pausedOrError', message: msg });
+                    }
                 } catch (err) {
-                    emitLog('warn', '视频弹题处理异常：' + (err?.message || err));
+                    if (!stopped) emitLog('warn', '视频弹题处理异常：' + (err?.message || err));
                 } finally {
                     this._videoQuizBusy = false;
                 }
@@ -1786,8 +2356,9 @@ export function buildPageAgentScript(options = {}) {
             },
 
             async _handleAudioTask(audio, container) {
-                if (this._docAudioBusy || stopped || !audio) return;
-                this._docAudioBusy = true;
+                if (this._docAudioTaskGen || stopped || !audio) return;
+                const gen = ++this._navGen;
+                this._docAudioTaskGen = gen;
                 this._activeAudioEl = audio;
                 try {
                     this._forceMute(audio);
@@ -1801,6 +2372,7 @@ export function buildPageAgentScript(options = {}) {
                             sleep(10000).then(() => { throw new Error('音频起播超时'); }),
                         ]);
                     } catch (err) {
+                        if (stopped || this._manualPaused || gen !== this._navGen || !audio.isConnected) return;
                         this._forceMute(audio, true);
                         await Promise.race([
                             audio.play(),
@@ -1809,7 +2381,7 @@ export function buildPageAgentScript(options = {}) {
                     }
                     let waited = 0;
                     let zeroProgressTicks = 0;
-                    while (!stopped && !this._manualPaused && audio.isConnected) {
+                    while (!stopped && !this._manualPaused && gen === this._navGen && audio.isConnected) {
                         if (audio.ended || container?.classList?.contains('ans-job-finished')) {
                             break;
                         }
@@ -1832,18 +2404,24 @@ export function buildPageAgentScript(options = {}) {
                         waited++;
                         if (waited > 7200) break;
                     }
-                    if (stopped || this._manualPaused) return;
+                    if (stopped || this._manualPaused || gen !== this._navGen || !audio.isConnected) {
+                        if (this._manualPaused) {
+                            try { audio.pause(); } catch { /* ignore */ }
+                        }
+                        return;
+                    }
                     this._completedAudio.add(audio);
                     emitLog('success', '音频任务点已完成，准备继续下一步...');
                     this._tryTimes = 0;
                     this._scheduleTimer(() => this.play(), 1000);
                 } catch (err) {
+                    if (stopped || gen !== this._navGen) return;
                     emitLog('warn', '音频任务点处理异常：' + (err?.message || err));
                     this._setState('stopped');
                     sendToHost({ type: 'alert', alertType: 'pausedOrError', message: '音频任务点异常暂停：' + (err?.message || err) });
                 } finally {
-                    this._activeAudioEl = null;
-                    this._docAudioBusy = false;
+                    if (this._docAudioTaskGen === gen && this._activeAudioEl === audio) this._activeAudioEl = null;
+                    if (this._docAudioTaskGen === gen) this._docAudioTaskGen = 0;
                 }
             },
 
@@ -1891,8 +2469,9 @@ export function buildPageAgentScript(options = {}) {
             },
 
             async _handleDocumentTask(docTask) {
-                if (this._docAudioBusy || stopped || !docTask) return;
-                this._docAudioBusy = true;
+                if (this._docAudioTaskGen || stopped || !docTask) return;
+                const gen = ++this._navGen;
+                this._docAudioTaskGen = gen;
                 try {
                     this._setState('reading');
                     emitLog('info', '检测到 PPT/PDF 文档任务点，开始模拟逐页阅读...');
@@ -1914,7 +2493,7 @@ export function buildPageAgentScript(options = {}) {
 
                     let idleSteps = 0;
                     for (let step = 0; step < 120; step++) {
-                        if (stopped || this._manualPaused) return;
+                        if (stopped || this._manualPaused || gen !== this._navGen || !docTask.frame?.isConnected) return;
                         if (isFinished()) break;
                         const docs = collectViewerDocs();
                         let progressed = false;
@@ -1962,16 +2541,17 @@ export function buildPageAgentScript(options = {}) {
                         }
 
                         await sleep(stepMs);
+                        if (stopped || this._manualPaused || gen !== this._navGen || !docTask.frame?.isConnected) return;
                         if (isFinished()) break;
                         idleSteps = progressed ? 0 : (idleSteps + 1);
                         if (idleSteps >= 3) break;
                     }
 
                     // 翻到底后最多再等待 5 秒确认学习通是否上报完成标记
-                    for (let w = 0; w < 10 && !stopped && !isFinished(); w++) {
+                    for (let w = 0; w < 10 && !stopped && !this._manualPaused && gen === this._navGen && docTask.frame?.isConnected && !isFinished(); w++) {
                         await sleep(500);
                     }
-                    if (stopped || this._manualPaused) return;
+                    if (stopped || this._manualPaused || gen !== this._navGen || !docTask.frame?.isConnected) return;
 
                     if (isFinished()) {
                         this._completedDocs.add(docTask.keyEl);
@@ -2002,11 +2582,12 @@ export function buildPageAgentScript(options = {}) {
                         sendToHost({ type: 'alert', alertType: 'pausedOrError', message: msg });
                     }
                 } catch (err) {
+                    if (stopped || gen !== this._navGen) return;
                     emitLog('warn', '文档任务点处理异常：' + (err?.message || err));
                     this._setState('stopped');
                     sendToHost({ type: 'alert', alertType: 'pausedOrError', message: '文档任务点异常暂停：' + (err?.message || err) });
                 } finally {
-                    this._docAudioBusy = false;
+                    if (this._docAudioTaskGen === gen) this._docAudioTaskGen = 0;
                 }
             },
 
@@ -2014,10 +2595,15 @@ export function buildPageAgentScript(options = {}) {
                 const video = this._getVideoEl();
                 this._manualPaused = !this._manualPaused;
                 if (this._manualPaused) {
+                    this._navGen++;
+                    this._docAudioTaskGen = 0;
                     this._isPlaying = false;
                     this._clearAllTimers();
                     if (video && !video.paused) {
                         try { video.pause(); } catch { /* ignore */ }
+                    }
+                    if (this._activeAudioEl && !this._activeAudioEl.paused) {
+                        try { this._activeAudioEl.pause(); } catch { /* ignore */ }
                     }
                     this._setState('paused');
                     emitLog('warn', '已手动暂停播放（再按 p 继续）');
@@ -2057,8 +2643,12 @@ export function buildPageAgentScript(options = {}) {
 
             _forceMute(video, forceElementMute = false) {
                 if (!video) return;
+                if (forceElementMute) {
+                    this._forceMutedMedia.add(video);
+                }
+                const mustMute = forceElementMute || this._forceMutedMedia.has(video);
                 try {
-                    if (this.configs.osMuted && !forceElementMute) {
+                    if (this.configs.osMuted && !mustMute) {
                         // 无头浏览器已启用进程级 --mute-audio 静音；保留元素有声轨道使 Chromium 后台页签自动关闭 H.264 画面软解（CPU 降 85%）
                         video.muted = false;
                         video.defaultMuted = false;
@@ -2202,7 +2792,7 @@ export function buildPageAgentScript(options = {}) {
                             this._scheduleTimer(() => this.play(), 2000);
                             return;
                         }
-                        if (cardsInfo.ready && (!cardsInfo.hasVideo || allVideosFinished) && this.configs.autoCompleteDocAudio && !this._docAudioBusy) {
+                        if (cardsInfo.ready && (!cardsInfo.hasVideo || allVideosFinished) && this.configs.autoCompleteDocAudio && !this._docAudioTaskGen) {
                             const audioTask = this._findPendingAudio();
                             if (audioTask) {
                                 this._handleAudioTask(audioTask.audio, audioTask.container);
@@ -2215,7 +2805,7 @@ export function buildPageAgentScript(options = {}) {
                             }
                         }
                         if (allVideosFinished) {
-                            if (this._docAudioBusy) return;
+                            if (this._docAudioTaskGen) return;
                             if (this.configs.mode === 'full' && cardsInfo.ready && cardsInfo.hasWork && !cardsInfo.allWorksPassed && !quizCompleted()) {
                                 this._videoEl = null;
                                 this._isPlaying = false;
@@ -2379,15 +2969,18 @@ export function buildPageAgentScript(options = {}) {
                             el.play(),
                             sleep(12000).then(() => { throw new Error('视频 play() 响应超时（12秒）'); }),
                         ]);
+                        if (stopped || this._manualPaused || !el.isConnected || this._videoEl !== el) return;
                         // 先成功起播，再设置倍速，避免起播前改动倍速被 VideoJS 重置或拦截
                         this._applyPlaybackRate(el);
                         this._tryTimes = 0;
+                        this._chapterAdvanceTimes = 0;
+                        this._stepSwitchAttempts = 0;
                         this._setState('playing');
                         emitLog('success', '视频开始后台静音播放（倍速：' + el.playbackRate + 'x）');
                         this._startVideoMonitoring();
                     } catch (playError) {
                         emitLog('warn', '视频启动播放遇到中断，尝试重试：' + (playError?.message || playError));
-                        this._handlePlayError(playError);
+                        await this._handlePlayError(playError);
                     }
                 } catch (error) {
                     if (this._tryTimes >= this.configs.maxRetries) {
@@ -2408,7 +3001,7 @@ export function buildPageAgentScript(options = {}) {
                 }
             },
 
-            _handlePlayError(error) {
+            async _handlePlayError(error) {
                 if (stopped || this._manualPaused) return;
                 this._isPlaying = false;
                 this._setState('loading');
@@ -2433,18 +3026,21 @@ export function buildPageAgentScript(options = {}) {
                 } catch {
                     // ignore
                 }
-                Promise.race([
-                    video.play(),
-                    sleep(10000).then(() => { throw new Error('静音恢复 play() 响应超时（10秒）'); }),
-                ]).then(() => {
-                    if (stopped || this._manualPaused) return;
+                try {
+                    await Promise.race([
+                        video.play(),
+                        sleep(10000).then(() => { throw new Error('静音恢复 play() 响应超时（10秒）'); }),
+                    ]);
+                    if (stopped || this._manualPaused || !video.isConnected || this._videoEl !== video) return;
                     this._isPlaying = true;
                     this._applyPlaybackRate(video);
                     emitLog('success', '静音恢复播放成功（倍速：' + video.playbackRate + 'x）');
                     this._tryTimes = 0;
+                    this._chapterAdvanceTimes = 0;
+                    this._stepSwitchAttempts = 0;
                     this._setState('playing');
                     this._startVideoMonitoring();
-                }).catch((err) => {
+                } catch (err) {
                     if (stopped || this._manualPaused) return;
                     this._isPlaying = false;
                     if (this._tryTimes >= this.configs.maxRetries) {
@@ -2456,7 +3052,7 @@ export function buildPageAgentScript(options = {}) {
                     }
                     this._tryTimes++;
                     this._scheduleTimer(() => this.play(), this.configs.retryInterval);
-                });
+                }
             },
 
             _currentCardsSrc() {
@@ -2520,9 +3116,15 @@ export function buildPageAgentScript(options = {}) {
             },
 
             _advanceLearningStep() {
-                if (this._stepSwitchPending && Date.now() - this._stepSwitchAt < 4000) return true;
                 const currentStepTitle = this._currentStepTitle();
                 if (isChapterTestTitle(currentStepTitle) || currentStepTitle === '视频') return false;
+                const stepKey = location.href + '|' + this._currentCardsSrc() + '|' + currentStepTitle;
+                if (stepKey !== this._lastStepSwitchKey) {
+                    this._lastStepSwitchKey = stepKey;
+                    this._stepSwitchAttempts = 0;
+                }
+                if (this._stepSwitchAttempts >= 3) return false;
+                if (this._stepSwitchPending && Date.now() - this._stepSwitchAt < 4000) return true;
 
                 const tabs = Array.from(document.querySelectorAll('.prev_white, .prev_ul li')).filter(visible);
                 const videoTab = tabs.find((el) => {
@@ -2532,6 +3134,7 @@ export function buildPageAgentScript(options = {}) {
                 if (videoTab) {
                     this._stepSwitchPending = true;
                     this._stepSwitchAt = Date.now();
+                    this._stepSwitchAttempts++;
                     emitLog('info', '点击顶部“视频”页签');
                     videoTab.click();
                     return true;
@@ -2873,6 +3476,7 @@ export function buildPageAgentScript(options = {}) {
 
                     if (nCells.length > this._cellData.currentNCellIndex + 1) {
                         const nextNIndex = this._cellData.currentNCellIndex + 1;
+                        this._cellData.currentNCellIndex = nextNIndex;
                         emitLog('info', '切换到同章节下一小节 (' + (nextNIndex + 1) + '/' + nCells.length + ')');
                         this._playCatalogNode(nCells[nextNIndex]);
                     } else {
@@ -2902,14 +3506,19 @@ export function buildPageAgentScript(options = {}) {
             },
 
             _playCatalogNode(nCell) {
-                this._nextUnitPending = false;
                 const clickable = nCell?.querySelector('.posCatalog_name');
                 if (!clickable) {
+                    this._nextUnitPending = false;
                     emitLog('error', '找不到可点击的课程目录节点，无法切换');
                     this._setState('stopped');
                     return;
                 }
                 const title = clickable.getAttribute('title') || clean(clickable.textContent) || '未知小节';
+                const prevUrl = location.href;
+                const prevCardsSrc = this._currentCardsSrc();
+                const prevNodeTitle = this._currentActiveNodeTitle();
+                this._navGen++;
+                this._docAudioTaskGen = 0;
                 emitLog('info', '点击切换到：' + title);
                 clickable.click();
                 this._completedVideos = new WeakSet();
@@ -2918,9 +3527,24 @@ export function buildPageAgentScript(options = {}) {
                 this._liveTaskBusy = false;
                 this._tryTimes = 0;
                 this._chapterAdvanceTimes = 0;
+                this._stepSwitchAttempts = 0;
                 this._videoEl = null;
                 this._isPlaying = false;
                 this._scheduleTimer(() => {
+                    this._nextUnitPending = false;
+                    if (stopped) return;
+                    const popup = detectAdvancePopup();
+                    const moved = location.href !== prevUrl
+                        || this._currentCardsSrc() !== prevCardsSrc
+                        || this._currentActiveNodeTitle() !== prevNodeTitle
+                        || Boolean(nCell.classList?.contains('posCatalog_active'));
+                    if (popup && !moved) {
+                        const msg = '切换目录节点「' + title + '」被学习通限制拦截（' + (popup.text || '任务点未完成或章节锁定') + '），已安全暂停';
+                        emitLog('error', msg);
+                        this._setState('stopped');
+                        sendToHost({ type: 'alert', alertType: 'pausedOrError', message: msg });
+                        return;
+                    }
                     this._initCellData();
                     if (this.configs.autoplay && !this._manualPaused) {
                         this.play();
@@ -2938,6 +3562,8 @@ export function buildPageAgentScript(options = {}) {
                     emitLog('warn', '已有切换任务正在进行，请稍候');
                     return;
                 }
+                this._navGen++;
+                this._docAudioTaskGen = 0;
                 this._manualPaused = false;
                 this._liveTaskBusy = false;
                 this._clearAllTimers();
@@ -2954,6 +3580,12 @@ export function buildPageAgentScript(options = {}) {
 
             _advanceChapterTest() {
                 if (this.configs.mode === 'v3') {
+                    if (!this._hasNextTabInCurrentUnit() && !this._hasNextCourseUnit()) {
+                        this._setState('completed');
+                        emitLog('success', 'V3 模式：本课程全部视频章节已学习完成（末节为章节测验）！');
+                        sendToHost({ type: 'courseCompleted' });
+                        return;
+                    }
                     if (this._chapterAdvanceTimes >= 3) {
                         this._setState('stopped');
                         emitLog('error', '章节测验连续跳过失败（已尝试3次），已停止以防循环。可切换完整模式或按 n 手动跳节。');
@@ -2993,6 +3625,7 @@ export function buildPageAgentScript(options = {}) {
                     .catch((err) => {
                         quizBusy = false;
                         this._nextUnitPending = false;
+                        if (stopped) return;
                         this._setState('stopped');
                         const errMsg = '章节测验自动作答停止：' + (err?.message || err);
                         emitLog('error', errMsg);
@@ -3084,7 +3717,8 @@ export function buildPageAgentScript(options = {}) {
                 for (let attempt = 0; attempt < 240; attempt++) {
                     if (stopped) throw new Error('脚本已停止');
                     if (quizCompleted()) return null;
-                    const questions = extractQuestions();
+                    const scoped = extractQuestions([submitDoc]);
+                    const questions = scoped.length ? scoped : extractQuestions();
                     const countText = clean(submitDoc.body.innerText).match(/题量\\s*[:：]\\s*(\\d+)/);
                     const expected = countText ? Number(countText[1]) : null;
                     if (questions.length && (!expected || questions.length === expected)) {
@@ -3171,7 +3805,15 @@ export function buildPageAgentScript(options = {}) {
                             const before = q.card.outerHTML;
                             option.element.click();
                             await sleep(150);
-                            const after = q.card.outerHTML;
+                            let after = q.card.outerHTML;
+                            if (before === after && !isOptionSelected(option.element)) {
+                                const innerBtn = option.element.querySelector('[onclick], .num_option, .num_option_dx, input, label, a, span');
+                                if (innerBtn && innerBtn !== option.element) {
+                                    innerBtn.click();
+                                    await sleep(150);
+                                    after = q.card.outerHTML;
+                                }
+                            }
                             if (before === after && !isOptionSelected(option.element)) {
                                 throw new Error('第 ' + (i + 1) + ' 题 ' + letter + ' 选项未确认选中，已停止提交');
                             }
@@ -3428,7 +4070,15 @@ export function buildPageAgentScript(options = {}) {
                             const before = q.card.outerHTML;
                             option.element.click();
                             await sleep(150);
-                            const after = q.card.outerHTML;
+                            let after = q.card.outerHTML;
+                            if (before === after && !isOptionSelected(option.element)) {
+                                const innerBtn = option.element.querySelector('[onclick], .num_option, .num_option_dx, input, label, a, span');
+                                if (innerBtn && innerBtn !== option.element) {
+                                    innerBtn.click();
+                                    await sleep(150);
+                                    after = q.card.outerHTML;
+                                }
+                            }
                             if (before === after && !isOptionSelected(option.element)) {
                                 return { ok: false, error: '选项 ' + letter + ' 点击后未确认选中' };
                             }
@@ -3516,23 +4166,79 @@ export function buildPageAgentScript(options = {}) {
 
                     if (!blankQuestions.length) return;
 
-                    // 2. 分批边算边填（默认 12 题/批，突破 50 题硬截断且避免 max_tokens 截断）
+                    // 1.5 分离常规题与疑似附件上传题（纯上传题必分离；文字+上传题仅在题干明显要求上传/带素材链接时进入双重判定）
+                    const attachmentCandidates = [];
+                    const regularQuestions = [];
+                    for (const q of blankQuestions) {
+                        const isPureUpload = q.category === 'upload';
+                        const isHintedUpload = Boolean(
+                            q.uploadInfo?.hasUploadControl
+                            && q.uploadInfo?.stemAsksUpload
+                            && (q.category !== 'blank' || q.uploadInfo?.hasStandaloneUpload),
+                        );
+                        if (isPureUpload || isHintedUpload) {
+                            attachmentCandidates.push(q);
+                            this._examAttachmentCards.set(q._examSig, q);
+                        } else {
+                            regularQuestions.push(q);
+                        }
+                    }
+
+                    // 2. 先分批边算边填常规题（默认 12 题/批，突破 50 题硬截断且避免 max_tokens 截断）
                     const batchSize = Math.max(1, Math.min(25, Number(this.configs.examBatchSize) || 12));
                     const batches = [];
-                    for (let start = 0; start < blankQuestions.length; start += batchSize) {
-                        batches.push(blankQuestions.slice(start, start + batchSize));
+                    for (let start = 0; start < regularQuestions.length; start += batchSize) {
+                        batches.push(regularQuestions.slice(start, start + batchSize));
                     }
-                    emitLog(
-                        'info',
-                        '本次识别到 ' + blankQuestions.length + ' 道空白新题' +
-                        (batches.length > 1 ? ('（分 ' + batches.length + ' 批，每批最多 ' + batchSize + ' 题）') : '') +
-                        '：' + blankQuestions.slice(0, 12).map((q) => q.kind).join('/') +
-                        (blankQuestions.length > 12 ? '...' : ''),
-                    );
+                    if (regularQuestions.length > 0) {
+                        emitLog(
+                            'info',
+                            '本次识别到 ' + regularQuestions.length + ' 道常规空白新题' +
+                            (batches.length > 1 ? ('（分 ' + batches.length + ' 批，每批最多 ' + batchSize + ' 题）') : '') +
+                            '：' + regularQuestions.slice(0, 12).map((q) => q.kind).join('/') +
+                            (regularQuestions.length > 12 ? '...' : ''),
+                        );
+                    }
 
                     for (let b = 0; b < batches.length; b++) {
                         if (stopped || this.configs.mode !== 'exam' || !isExamPage()) break;
-                        const batch = batches[b];
+                        const rawBatch = batches[b];
+                        const lateDraftItems = [];
+                        const batch = [];
+                        for (const q of rawBatch) {
+                            const lateDraft = detectExamDraft(q);
+                            if (lateDraft.hasDraft) {
+                                this._examSolvedSignatures.add(q._examSig);
+                                lateDraftItems.push({
+                                    signature: q._examSig,
+                                    seq: q._examSeq,
+                                    questionNo: q._examNo,
+                                    type: q.kind,
+                                    question: q.title,
+                                    tier: 'skipped_draft',
+                                    status: 'skipped_draft',
+                                    answer: lateDraft.answer,
+                                    voteSummary: '已有草稿/已跳过',
+                                    analysis: '检测到你在等待批次期间已手动填写，已跳过保护（绝不覆写、未消耗 Token）',
+                                    error: '',
+                                    candidates: [],
+                                });
+                            } else {
+                                batch.push(q);
+                            }
+                        }
+                        if (lateDraftItems.length > 0) {
+                            emitLog('info', '第 ' + (b + 1) + '/' + batches.length + ' 批检测到 ' + lateDraftItems.length + ' 道人工已填题目，已跳过保护');
+                            sendToHost({
+                                type: 'examReviewReport',
+                                batchIndex: b + 1,
+                                totalBatches: batches.length,
+                                examTitle: document.title || '',
+                                items: lateDraftItems,
+                                done: batch.length === 0 && b === batches.length - 1,
+                            });
+                        }
+                        if (!batch.length) continue;
                         const hasEncryptedFont = batch.some((q) => detectDocEncryptedFont(q.doc));
                         const payload = batch.map((q, i) => {
                             const item = { id: i + 1, type: q.kind, question: q.title, hasImage: cardHasContentImage(q.card) };
@@ -3548,7 +4254,9 @@ export function buildPageAgentScript(options = {}) {
                         this._setState('exam_assist');
                         emitLog(
                             'info',
-                            '正在请求 DeepSeek 3 路共识作答（第 ' + batchLabel + ' 批，共 ' + batch.length + ' 题' +
+                            '正在请求 AI' +
+                            (this.configs.examHasDoubtReview ? '（DeepSeek 初选 + 存疑双模型复核）' : ' 3 路共识') +
+                            '作答（第 ' + batchLabel + ' 批，共 ' + batch.length + ' 题' +
                             (hasEncryptedFont ? ' · 加密字体视觉识题' : (needsVision ? ' · 含图视觉识题' : '')) + '）...',
                         );
 
@@ -3565,12 +4273,13 @@ export function buildPageAgentScript(options = {}) {
                                 batchLabel,
                                 examTitle: document.title || '',
                                 chapterTitle: document.title || '在线考试',
-                            }, 240000);
+                            }, 360000);
                         } catch (err) {
                             batchError = String(err?.message || err);
                         } finally {
                             this._activeQuizQuestions = null;
                         }
+                        if (stopped) break;
 
                         if (batchError) {
                             const isFatalConfig = /未配置 DeepSeek API Key/i.test(batchError);
@@ -3650,6 +4359,31 @@ export function buildPageAgentScript(options = {}) {
                                     voteSummary: '答案校验失败',
                                     analysis: meta?.analysis || '',
                                     error: checked.error,
+                                    reviewChain: meta?.reviewChain || '',
+                                    escalated: Boolean(meta?.escalated),
+                                    overturned: Boolean(meta?.overturned),
+                                    stillDisputed: Boolean(meta?.stillDisputed),
+                                    candidates: metaCandidates,
+                                });
+                                continue;
+                            }
+
+                            // 回填前二次核查：若学生在 AI 思考期间已手动填写本题，绝不覆写人工改动
+                            const midDraft = detectExamDraft(q);
+                            if (midDraft.hasDraft) {
+                                emitLog('info', '第 ' + q._examNo + ' 题检测到你已手动填写，已跳过保护（绝不覆写）');
+                                batchReportItems.push({
+                                    signature: q._examSig,
+                                    seq: q._examSeq,
+                                    questionNo: q._examNo,
+                                    type: q.kind,
+                                    question: displayQuestion,
+                                    tier: 'skipped_draft',
+                                    status: 'skipped_draft',
+                                    answer: midDraft.answer,
+                                    voteSummary: '人工已填/已跳过',
+                                    analysis: '检测到 AI 作答期间你已手动填写本题，已保留人工答案（绝不覆写）',
+                                    error: '',
                                     candidates: metaCandidates,
                                 });
                                 continue;
@@ -3672,6 +4406,10 @@ export function buildPageAgentScript(options = {}) {
                                     voteSummary: '页面填写失败',
                                     analysis: meta?.analysis || '',
                                     error: filled.error,
+                                    reviewChain: meta?.reviewChain || '',
+                                    escalated: Boolean(meta?.escalated),
+                                    overturned: Boolean(meta?.overturned),
+                                    stillDisputed: Boolean(meta?.stillDisputed),
                                     candidates: metaCandidates,
                                 });
                                 continue;
@@ -3679,7 +4417,7 @@ export function buildPageAgentScript(options = {}) {
 
                             filledCount++;
                             const validTiers = new Set(['arbitrated', 'majority', 'subjective', 'unanimous']);
-                            const tier = q.category === 'subjective'
+                            const tier = (q.category === 'subjective' && !meta?.escalated)
                                 ? 'subjective'
                                 : (validTiers.has(meta?.tier) ? meta.tier : 'unanimous');
                             batchReportItems.push({
@@ -3694,6 +4432,10 @@ export function buildPageAgentScript(options = {}) {
                                 voteSummary: meta?.voteSummary || (tier === 'subjective' ? '主观题' : '已完成'),
                                 analysis: meta?.analysis || '',
                                 error: '',
+                                reviewChain: meta?.reviewChain || '',
+                                escalated: Boolean(meta?.escalated),
+                                overturned: Boolean(meta?.overturned),
+                                stillDisputed: Boolean(meta?.stillDisputed),
                                 candidates: metaCandidates,
                             });
                             filledSummary.push({
@@ -3705,6 +4447,7 @@ export function buildPageAgentScript(options = {}) {
                                 text: checked.answer.text || '',
                             });
                         }
+                        if (stopped) break;
 
                         if (filledSummary.length > 0) {
                             sendToHost({
@@ -3724,65 +4467,543 @@ export function buildPageAgentScript(options = {}) {
                             items: batchReportItems,
                             done: b === batches.length - 1,
                         });
-                        emitLog(
-                            failedCount > 0 ? 'warn' : 'success',
-                            '第 ' + batchLabel + ' 批已自动填写 ' + filledCount + ' 题' +
-                            (failedCount > 0 ? ('，异常跳过 ' + failedCount + ' 题') : '') +
-                            '（交卷需你本人操作）',
-                        );
-                    }
+                            emitLog(
+                                failedCount > 0 ? 'warn' : 'success',
+                                '第 ' + batchLabel + ' 批已自动填写 ' + filledCount + ' 题' +
+                                (failedCount > 0 ? ('，异常跳过 ' + failedCount + ' 题') : '') +
+                                (this.configs.examAutoSubmit ? '（审核无误将自动推进与交卷）' : '（交卷需你本人操作）'),
+                            );
+                        }
+
+                        // 4. 逐题处理附件上传题（双重判定 + AI 生成预览 + 安全拦截不自动交白卷）
+                        if (attachmentCandidates.length > 0 && !stopped && this.configs.mode === 'exam' && isExamPage()) {
+                            emitLog('warn', '检测到 ' + attachmentCandidates.length + ' 道疑似附件/图纸上传题，正在生成预览并锁住自动交卷以防漏传...');
+                            for (const aq of attachmentCandidates) {
+                                if (stopped || this.configs.mode !== 'exam' || !isExamPage()) break;
+                                const lateDraft = detectExamDraft(aq);
+                                if (lateDraft.hasDraft) {
+                                    this._examSolvedSignatures.add(aq._examSig);
+                                    sendToHost({
+                                        type: 'examReviewReport',
+                                        examTitle: document.title || '',
+                                        items: [{
+                                            signature: aq._examSig,
+                                            seq: aq._examSeq,
+                                            questionNo: aq._examNo,
+                                            type: aq.kind,
+                                            question: aq.title,
+                                            tier: 'skipped_draft',
+                                            status: 'skipped_draft',
+                                            answer: lateDraft.answer,
+                                            voteSummary: '已有草稿/已跳过',
+                                            analysis: '检测到本题已填写或已上传附件，已跳过保护',
+                                            error: '',
+                                            candidates: [],
+                                        }],
+                                        done: false,
+                                    });
+                                    continue;
+                                }
+
+                                this._examSolvedSignatures.add(aq._examSig);
+                                this._activeQuizQuestions = [aq];
+                                let prepRes = null;
+                                let prepErr = '';
+                                try {
+                                    prepRes = await askHost('prepareExamAttachment', {
+                                        signature: aq._examSig,
+                                        seq: aq._examSeq,
+                                        questionNo: aq._examNo,
+                                        questionType: aq.kind,
+                                        question: aq.title,
+                                        hasTextField: aq.fields.length > 0,
+                                        hasImage: cardHasContentImage(aq.card),
+                                        hasUploadControl: Boolean(aq.uploadInfo?.hasUploadControl),
+                                        hasStandaloneUpload: Boolean(aq.uploadInfo?.hasStandaloneUpload),
+                                        acceptExts: aq.uploadInfo?.acceptExts || [],
+                                        uploadHints: aq.uploadInfo?.uploadHints || '',
+                                        materialLinks: aq.uploadInfo?.materialLinks || [],
+                                        examTitle: document.title || '',
+                                    }, 360000);
+                                } catch (err) {
+                                    prepErr = String(err?.message || err);
+                                } finally {
+                                    this._activeQuizQuestions = null;
+                                }
+                                if (stopped) break;
+
+                                if (prepErr || !prepRes) {
+                                    this._examPendingUploads.add(aq._examSig);
+                                    sendToHost({
+                                        type: 'examReviewReport',
+                                        examTitle: document.title || '',
+                                        items: [{
+                                            signature: aq._examSig,
+                                            seq: aq._examSeq,
+                                            questionNo: aq._examNo,
+                                            type: aq.kind,
+                                            question: aq.title,
+                                            tier: 'upload_manual',
+                                            status: 'upload_manual',
+                                            answer: '',
+                                            voteSummary: '附件生成异常 · 请人工上传',
+                                            analysis: prepErr || '附件生成失败，请在考场手动上传文件',
+                                            error: prepErr || '附件生成失败',
+                                            candidates: [],
+                                            attachment: {
+                                                status: 'manual',
+                                                needsManual: true,
+                                                manualReason: prepErr || '附件自动生成失败，请手动上传',
+                                                canAutoUpload: Boolean(aq.uploadInfo?.hasStandaloneUpload),
+                                            },
+                                        }],
+                                        done: true,
+                                    });
+                                    continue;
+                                }
+
+                                // 双重判定确认：带文字框的普通主观题，其实不需要上传附件
+                                if (prepRes.requiresUpload === false && aq.fields.length > 0) {
+                                    const textAns = String(prepRes.companionText || '').trim();
+                                    let fillRes = { ok: false, error: '未生成有效文字答案' };
+                                    if (textAns) {
+                                        if (detectExamDraft(aq).hasDraft) {
+                                            fillRes = { ok: true, error: '' };
+                                        } else {
+                                            fillRes = await this._fillSingleExamAnswer(aq, { text: textAns })
+                                                .catch((err) => ({ ok: false, error: String(err?.message || err) }));
+                                        }
+                                    }
+                                    sendToHost({
+                                        type: 'examReviewReport',
+                                        examTitle: document.title || '',
+                                        items: [{
+                                            signature: aq._examSig,
+                                            seq: aq._examSeq,
+                                            questionNo: aq._examNo,
+                                            type: aq.kind,
+                                            question: aq.title,
+                                            tier: fillRes.ok ? 'subjective' : 'error',
+                                            status: fillRes.ok ? 'filled' : 'error',
+                                            answer: textAns ? (textAns.length > 80 ? textAns.slice(0, 77) + '...' : textAns) : '',
+                                            voteSummary: fillRes.ok ? '主观题（确认无需上传附件）' : '页面填写失败',
+                                            analysis: prepRes.summary || '双重判定为普通文字主观题，已填写文字答案',
+                                            error: fillRes.ok ? '' : (fillRes.error || '页面填写失败'),
+                                            candidates: [],
+                                        }],
+                                        done: true,
+                                    });
+                                    continue;
+                                }
+
+                                // 确认为附件题：若有配套文本框说明则先填入，但不自动上传，推送预览卡片给副窗
+                                this._examPendingUploads.add(aq._examSig);
+                                if (prepRes.companionText && aq.fields.length > 0 && !detectExamDraft(aq).hasDraft) {
+                                    await this._fillSingleExamAnswer(aq, { text: prepRes.companionText }).catch(() => {});
+                                }
+                                sendToHost({
+                                    type: 'examReviewReport',
+                                    examTitle: document.title || '',
+                                    items: [{
+                                        signature: aq._examSig,
+                                        seq: aq._examSeq,
+                                        questionNo: aq._examNo,
+                                        type: aq.kind,
+                                        question: aq.title,
+                                        tier: prepRes.tier === 'upload_manual' ? 'upload_manual' : 'upload_pending',
+                                        status: prepRes.tier === 'upload_manual' ? 'upload_manual' : 'upload_pending',
+                                        answer: prepRes.attachment?.fileName || (prepRes.tier === 'upload_manual' ? '需人工上传' : '附件已就绪待确认'),
+                                        voteSummary: prepRes.voteSummary || (prepRes.tier === 'upload_manual' ? '复杂图纸/素材 · 建议人工上传' : '附件已生成 · 请在副窗预览确认'),
+                                        analysis: prepRes.attachment?.summary || prepRes.attachment?.manualReason || '',
+                                        error: prepRes.tier === 'upload_manual' ? (prepRes.attachment?.manualReason || '') : '',
+                                        candidates: [],
+                                        attachment: {
+                                            ...(prepRes.attachment || {}),
+                                            canAutoUpload: Boolean(aq.uploadInfo?.hasStandaloneUpload),
+                                        },
+                                    }],
+                                    done: true,
+                                });
+                            }
+                        }
                 } finally {
                     this._activeQuizQuestions = null;
                     this._examBatchBusy = false;
                 }
             },
 
+            _resolveExamAttachmentCard(signature) {
+                const cached = this._examAttachmentCards.get(signature);
+                if (cached?.card?.isConnected) return cached;
+                const live = extractQuestions();
+                for (const q of live) {
+                    const sig = examQuestionSignature(q);
+                    if (sig === signature) {
+                        this._examAttachmentCards.set(signature, q);
+                        return q;
+                    }
+                }
+                return null;
+            },
+
+            _findExamAttachmentFileInput(signature) {
+                const q = this._resolveExamAttachmentCard(signature);
+                if (!q?.card) return null;
+                const inputs = Array.from(q.card.querySelectorAll('input[type="file"]'))
+                    .filter((inp) => !inp.disabled && !inp.closest('.edui-toolbar, .edui-dialog'));
+                return inputs[0] || null;
+            },
+
+            _clickExamAttachmentTrigger(signature) {
+                const q = this._resolveExamAttachmentCard(signature);
+                if (!q?.card) return false;
+                try { q.card.scrollIntoView({ block: 'center' }); } catch { /* ignore */ }
+                const btns = Array.from(q.card.querySelectorAll(
+                    'button, a, label, span, div, [role="button"], .addAttach, .uploadBtn, .webuploader-pick',
+                )).filter((el) => {
+                    if (!visible(el) || el.closest('.edui-toolbar, .edui-dialog')) return false;
+                    if (el.children.length > 3) return false;
+                    const txt = clean(el.innerText || el.textContent || el.getAttribute('title') || el.getAttribute('aria-label'));
+                    if (UPLOAD_BTN_TEXT_RE.test(txt) && txt.length <= 28) return true;
+                    return /\\b(addAttach|uploadBtn|webuploader-pick|add-attach|upload-attach|exam-upload)\\b/i.test(String(el.className || ''));
+                });
+                if (btns.length > 0) {
+                    btns[0].click();
+                    return true;
+                }
+                const inp = this._findExamAttachmentFileInput(signature);
+                if (inp) {
+                    inp.click();
+                    return true;
+                }
+                return false;
+            },
+
+            _markExamAttachmentAutoUploaded(signature) {
+                const sig = String(signature || '').trim();
+                if (!sig) return false;
+                this._examPendingUploads.delete(sig);
+                const cached = this._examAttachmentCards.get(sig);
+                if (cached) cached._manualUploadReported = true;
+                return true;
+            },
+
+            _detectExamAttachmentUploaded(signature) {
+                const q = this._resolveExamAttachmentCard(signature);
+                if (!q?.card) return [];
+                return detectUploadedAttachments(q.card);
+            },
+
+            async _resumeExamAutoSubmitNow() {
+                if (stopped || this.configs.mode !== 'exam' || this._examSubmitted) {
+                    return { submitted: false, reason: '当前不处于可交卷状态' };
+                }
+                this._examSubmitBlockedWarnedSig = '';
+                const submitDoc = courseDocuments().find((d) => Boolean(findExamSubmitButton(d)));
+                if (!submitDoc) {
+                    return { submitted: false, reason: '当前页面未找到交卷按钮（若为分屏试卷请先翻到最后一页）' };
+                }
+                return await this._submitExamSafely(submitDoc);
+            },
+
+            async _confirmExamSubmitDialog() {
+                for (let i = 0; i < 24; i++) {
+                    if (stopped) throw new Error('脚本已停止');
+                    if (isExamSubmittedPage()) return true;
+                    const dialogs = courseDocuments().flatMap((doc) =>
+                        Array.from(doc.querySelectorAll('#popok,[role="dialog"],[role="alertdialog"],.layui-layer-dialog,.el-message-box,.modal,.maskDiv,.popDiv')),
+                    );
+                    const platformBtn = dialogs.find((el) => el.id === 'popok' && visible(el));
+                    if (platformBtn) {
+                        const message = clean(platformBtn.ownerDocument.querySelector('#popcontent')?.innerText);
+                        const hasUnanswered = /还有\\s*\\d+\\s*题未作答|有题目未作答|存在未答题|未答完/.test(message);
+                        if (hasUnanswered && this.configs.examSubmitRequireNoError) {
+                            const cancelBtn = platformBtn.ownerDocument.querySelector('#popcancel, .popCancel');
+                            if (cancelBtn && visible(cancelBtn)) cancelBtn.click();
+                            throw new Error('考场交卷提示仍有未作答题（' + message.slice(0, 80) + '），已安全取消自动交卷');
+                        }
+                        emitLog('info', '确认考场交卷弹窗：' + (message || '确定交卷'));
+                        platformBtn.click();
+                        return true;
+                    }
+                    const dialog = dialogs.find((el) => el.id !== 'popok' && visible(el) && /交卷|提交|确认|确定|作答/.test(clean(el.innerText)));
+                    if (dialog) {
+                        const dText = clean(dialog.innerText);
+                        if (/还有\\s*\\d+\\s*题未作答|有题目未作答|存在未答题|未答完/.test(dText) && this.configs.examSubmitRequireNoError) {
+                            const cancelBtn = findButton(dialog, '取消') || findButton(dialog, '继续作答');
+                            if (cancelBtn) cancelBtn.click();
+                            throw new Error('考场交卷提示仍有未作答题（' + dText.slice(0, 80) + '），已安全取消自动交卷');
+                        }
+                        const confirmBtn = findButton(dialog, '确认交卷')
+                            || findButton(dialog, '确定交卷')
+                            || findButton(dialog, '确定')
+                            || findButton(dialog, '确认')
+                            || findButton(dialog, '提交')
+                            || findButton(dialog, '交卷');
+                        if (confirmBtn) {
+                            emitLog('info', '确认考场交卷弹窗：' + clean(confirmBtn.innerText || confirmBtn.value));
+                            confirmBtn.click();
+                            return true;
+                        }
+                    }
+                    await sleep(250);
+                }
+                return false;
+            },
+
+            async _submitExamSafely(submitDoc) {
+                if (stopped || this.configs.mode !== 'exam' || !this.configs.examAutoSubmit || this._examSubmitted || this._examSubmitInFlight) {
+                    return { submitted: false, reason: '未触发自动交卷条件' };
+                }
+                this._examSubmitInFlight = true;
+                try {
+                    let gate = null;
+                    try {
+                        gate = await askHost('checkExamReadyToSubmit', {}, 15000);
+                    } catch (err) {
+                        return { submitted: false, reason: '交卷前状态校验失败：' + (err?.message || err) };
+                    }
+                    if (!gate?.allowSubmit) {
+                        return { submitted: false, reason: gate?.reason || '未通过交卷前准确率守门检查' };
+                    }
+                    const submitBtn = findExamSubmitButton(submitDoc);
+                    if (!submitBtn) {
+                        return { submitted: false, reason: '当前页面未找到可点击的交卷按钮' };
+                    }
+
+                    this._setState('exam_submitting');
+                    const c = gate.counts || {};
+                    emitLog(
+                        'info',
+                        '全部题目已审核并回填完成（共 ' + (c.total || 0) + ' 题，异常 0 题），1.5 秒后自动执行交卷...',
+                    );
+                    await sleep(1500);
+                    if (stopped) return { submitted: false, reason: '脚本已停止' };
+
+                    try {
+                        submitBtn.scrollIntoView({ block: 'center' });
+                        submitBtn.click();
+                        await this._confirmExamSubmitDialog();
+
+                        for (let wait = 0; wait < 40; wait++) {
+                            if (stopped) break;
+                            await sleep(500);
+                            if (isExamSubmittedPage() || !findExamSubmitButton(submitDoc)) {
+                                this._examSubmitted = true;
+                                this._setState('exam_submitted');
+                                sendToHost({
+                                    type: 'examSubmitted',
+                                    gradeText: detectQuizGradeText(),
+                                });
+                                return { submitted: true };
+                            }
+                        }
+                        return { submitted: false, reason: '已点击交卷但页面未跳转且交卷按钮仍存在，请人工确认是否交卷成功' };
+                    } catch (err) {
+                        const msg = String(err?.message || err);
+                        emitLog('warn', msg);
+                        return { submitted: false, reason: msg };
+                    }
+                } finally {
+                    this._examSubmitInFlight = false;
+                }
+            },
+
+            _tryExamAutoEnter() {
+                if (!this.configs.examAutoEnter || this._examAntiCheatBlocked) return false;
+                const pageText = clean(courseDocuments().map((d) => d.body?.innerText || '').join(' '));
+                const curHref = String(location.href || '');
+                const looksLikePreExamPage = /(?:exam|testStart|reVersion|examNotice|exam-ans)/i.test(curHref)
+                    || /考试须知|考生须知|考试说明|考试时间|开始作答|诚信考试|确认进入考试|开始考试|人脸识别|活体检测|摄像头权限/.test(pageText);
+                if (!looksLikePreExamPage) return false;
+                if (/人脸识别|活体检测|需要开启摄像头|摄像头权限|请使用学习通客户端|仅限移动端考试|滑动拼图验证/.test(pageText)) {
+                    this._examAntiCheatBlocked = true;
+                    const msg = '检测到本场考试要求人脸识别/摄像头或学习通客户端监考，服务端无头模式无法自动通过，请改用本地电脑桌面端开考';
+                    emitLog('error', msg);
+                    sendToHost({ type: 'alert', alertType: 'pausedOrError', message: msg });
+                    return true;
+                }
+                if (this._examAutoEnterAttempts >= 3) return false;
+                for (const d of courseDocuments()) {
+                    for (const cb of d.querySelectorAll('input[type="checkbox"]')) {
+                        if (visible(cb) && !cb.checked) {
+                            const lbl = clean(cb.closest('label, p, div, li')?.innerText || '');
+                            if (/阅读|同意|知晓|承诺|诚信|须知/.test(lbl)) cb.click();
+                        }
+                    }
+                    const startBtn = Array.from(d.querySelectorAll('a, button, input[type="button"], input[type="submit"], span, div')).find((el) => {
+                        if (!visible(el) || el.children.length > 2) return false;
+                        const t = clean(el.innerText || el.value || el.title);
+                        return /^(?:开始考试|进入考试|继续考试|开始作答|立即开始|进入答题|确定开始|确认进入)$/.test(t);
+                    });
+                    if (startBtn) {
+                        this._examAutoEnterAttempts++;
+                        emitLog('info', '服务端无头模式检测到开考确认页，自动点击「' + clean(startBtn.innerText || startBtn.value) + '」...');
+                        startBtn.click();
+                        return true;
+                    }
+                }
+                return false;
+            },
+
             async _examPollTick() {
-                if (stopped || this.configs.mode !== 'exam' || this._examBatchBusy) return;
-                if (!isExamPage()) {
-                    if (this._examEnteredOnce) {
-                        this._examEnteredOnce = false;
-                        emitLog('info', '已离开考试页面，继续待命等待新考场...');
+                if (stopped || this.configs.mode !== 'exam' || this._examBatchBusy || this._examPollBusy || this._examSubmitted) return;
+                this._examPollBusy = true;
+                try {
+                    if (isExamSubmittedPage()) {
+                        this._examSubmitted = true;
+                        this._setState('exam_submitted');
+                        sendToHost({ type: 'examSubmitted', gradeText: detectQuizGradeText() });
+                        return;
                     }
-                    if (!this._examWaitLogged) {
-                        this._examWaitLogged = true;
-                        emitLog('info', '正在等待进入考试页面（请在本地浏览器窗口自行登录并进入考场，无超时限制）...');
+                    if (!isExamPage()) {
+                        if (this.configs.examAutoEnter && !/passport2\\.chaoxing\\.com\\/login/i.test(String(location.href || ''))) {
+                            if (this._tryExamAutoEnter()) return;
+                        }
+                        if (this._examEnteredOnce) {
+                            this._examEnteredOnce = false;
+                            this._examEmptyDiagUrl = '';
+                            emitLog('info', '已离开考试页面，继续待命等待新考场...');
+                        }
+                        if (!this._examWaitLogged) {
+                            this._examWaitLogged = true;
+                            emitLog('info', '正在等待进入考试页面（请在本地浏览器窗口自行登录并进入考场，无超时限制）...');
+                        }
+                        if (this._state !== 'exam_waiting') {
+                            this._setState('exam_waiting');
+                        }
+                        return;
                     }
-                    if (this._state !== 'exam_waiting') {
-                        this._setState('exam_waiting');
-                    }
-                    return;
-                }
 
-                if (!this._examEnteredOnce) {
-                    this._examEnteredOnce = true;
-                    this._examWaitLogged = false;
-                    emitLog('warn', '检测到考试页面：自动填答，绝不自动交卷。');
-                }
+                    if (!this._examEnteredOnce) {
+                        this._examEnteredOnce = true;
+                        this._examWaitLogged = false;
+                        this._examEmptyDiagUrl = '';
+                        emitLog(
+                            'warn',
+                            this.configs.examAutoSubmit
+                                ? '检测到考试页面：将自动完成初选 + 存疑复核、自动下一题，并在确认无未填异常后自动交卷。'
+                                : (this.configs.examAutoNext
+                                    ? '检测到考试页面：自动填答并自动下一题，最后交卷需你手动点击。'
+                                    : '检测到考试页面：自动填答，绝不自动交卷。'),
+                        );
+                    }
 
-                const initialQuestions = extractQuestions();
-                const hasUnseen = initialQuestions.some((q) => !this._examSolvedSignatures.has(examQuestionSignature(q)));
-                if (!hasUnseen) {
+                    const initialQuestions = extractQuestions();
+                    if (!initialQuestions.length) {
+                        if (this._tryExamAutoEnter()) return;
+                        const diagKey = String(location.href || '');
+                        if (this._examEmptyDiagUrl !== diagKey) {
+                            this._examEmptyDiagUrl = diagKey;
+                            emitLog('warn', '检测到考试页面结构，但暂未提取到可作答题目（可能为开始前确认页、加载中或只读预览页；进入正式答题界面后会自动识别，或点击「重新接管」重试）');
+                        }
+                    } else {
+                        this._examEmptyDiagUrl = '';
+                    }
+                    const hasUnseen = initialQuestions.some((q) => !this._examSolvedSignatures.has(examQuestionSignature(q)));
+                    if (hasUnseen) {
+                        // 轻等 350ms 让无刷新翻页的 DOM 渲染稳定，再提取未处理新题
+                        this._setState('exam_assist');
+                        await sleep(350);
+                        if (stopped || this.configs.mode !== 'exam' || !isExamPage()) return;
+                        const settledQuestions = extractQuestions();
+                        const unseen = settledQuestions.filter((q) => !this._examSolvedSignatures.has(examQuestionSignature(q)));
+                        if (unseen.length > 0) {
+                            await this._processExamQuestions(unseen);
+                        }
+                    }
+                    if (stopped || this.configs.mode !== 'exam' || !isExamPage() || this._examSubmitted) return;
+
+                    // 被动监听已追踪附件题：若用户在考场浏览器中手动上传了附件，立即通知宿主同步副窗状态
+                    if (this._examAttachmentCards.size > 0) {
+                        for (const [sig, aq] of this._examAttachmentCards.entries()) {
+                            if (aq._manualUploadReported) continue;
+                            if (!aq?.card?.isConnected) continue;
+                            const files = detectUploadedAttachments(aq.card);
+                            if (files.length > 0) {
+                                aq._manualUploadReported = true;
+                                this._examPendingUploads.delete(sig);
+                                sendToHost({
+                                    type: 'examAttachmentUploadedManual',
+                                    signature: sig,
+                                    files,
+                                });
+                            }
+                        }
+                    }
+
+                    // 再次提取当前页，确认无待作答新题后再决定：自动下一题 / 自动交卷 / 交还人工
+                    const currentQuestions = extractQuestions();
+                    const stillUnseen = currentQuestions.some((q) => !this._examSolvedSignatures.has(examQuestionSignature(q)));
+                    if (stillUnseen) return;
+
+                    if (this.configs.examAutoNext && currentQuestions.length > 0) {
+                        const nextBtn = findExamNextButton();
+                        if (nextBtn) {
+                            const pendingUploadSigs = currentQuestions
+                                .map(examQuestionSignature)
+                                .filter((sig) => this._examPendingUploads.has(sig));
+                            if (pendingUploadSigs.length > 0) {
+                                const pauseKey = pendingUploadSigs.join('|');
+                                if (this._examUploadPauseWarnedSig !== pauseKey) {
+                                    this._examUploadPauseWarnedSig = pauseKey;
+                                    emitLog('warn', '当前题屏存在待确认上传的附件题，已暂停「自动下一题」等待附件上传完成...');
+                                }
+                                if (this._state !== 'exam_ready') {
+                                    this._setState('exam_ready');
+                                }
+                                return;
+                            }
+                            const pageSig = currentQuestions.map(examQuestionSignature).join('||') + '@' + String(location.href || '');
+                            const sameAsLast = pageSig === this._examLastNextClickSig;
+                            const elapsedSinceClick = Date.now() - (this._examLastNextClickAt || 0);
+                            if (!sameAsLast || (this._examSameSigClickCount < 2 && elapsedSinceClick >= 8000)) {
+                                this._examLastNextClickSig = pageSig;
+                                this._examLastNextClickAt = Date.now();
+                                this._examSameSigClickCount = sameAsLast ? (this._examSameSigClickCount + 1) : 1;
+                                const btnLabel = clean(nextBtn.innerText || nextBtn.value || nextBtn.title) || '下一题';
+                                emitLog('info', '当前题屏已审核完成，自动点击「' + btnLabel + '」...');
+                                await sleep(500);
+                                if (stopped || this.configs.mode !== 'exam') return;
+                                nextBtn.scrollIntoView({ block: 'center' });
+                                nextBtn.click();
+                                return;
+                            }
+                            if (this._examSameSigClickCount >= 2 && this._examSubmitBlockedWarnedSig !== ('stuck@' + pageSig)) {
+                                this._examSubmitBlockedWarnedSig = 'stuck@' + pageSig;
+                                emitLog('warn', '点击「下一题/下一页」后题目未切换，请检查是否已到末页或存在未满足的校验规则');
+                            }
+                        }
+                    }
+
+                    if (this.configs.examAutoSubmit && currentQuestions.length > 0) {
+                        const submitDoc = courseDocuments().find((d) => Boolean(findExamSubmitButton(d)));
+                        if (submitDoc) {
+                            const submitSig = 'sub@' + currentQuestions.map(examQuestionSignature).join('||') + '@' + String(location.href || '');
+                            if (this._examSubmitBlockedWarnedSig !== submitSig) {
+                                const subRes = await this._submitExamSafely(submitDoc);
+                                if (!subRes.submitted) {
+                                    this._examSubmitBlockedWarnedSig = submitSig;
+                                    emitLog('warn', subRes.reason || '未执行自动交卷，已转为等待人工核对交卷');
+                                    sendToHost({ type: 'examSubmitAborted', message: subRes.reason || '存在未填异常题，已安全暂停交卷' });
+                                    this._setState('exam_ready');
+                                }
+                                return;
+                            }
+                        }
+                    }
+
                     if (this._state !== 'exam_ready') {
                         this._setState('exam_ready');
+                        emitLog(
+                            'success',
+                            this.configs.examAutoSubmit
+                                ? '本屏题目已审核处理完成，等待满足交卷条件或由你手动核对交卷'
+                                : '本屏题目已处理完成，控制权已永久交还：请直接在浏览器内核对并手动交卷（翻页出现新题将自动补答，绝不覆写人工改动）',
+                        );
                     }
-                    return;
-                }
-
-                // 轻等 350ms 让无刷新翻页的 DOM 渲染稳定，再提取未处理新题
-                this._setState('exam_assist');
-                await sleep(350);
-                if (stopped || this.configs.mode !== 'exam' || !isExamPage()) return;
-                const settledQuestions = extractQuestions();
-                const unseen = settledQuestions.filter((q) => !this._examSolvedSignatures.has(examQuestionSignature(q)));
-                if (unseen.length > 0) {
-                    await this._processExamQuestions(unseen);
-                    if (!stopped && this.configs.mode === 'exam' && isExamPage()) {
-                        this._setState('exam_ready');
-                        emitLog('success', '本屏题目已处理完成，控制权已永久交还：请直接在浏览器内核对并手动交卷（翻页出现新题将自动补答，绝不覆写人工改动）');
-                    }
-                } else if (this._state !== 'exam_ready') {
-                    this._setState('exam_ready');
+                } finally {
+                    this._examPollBusy = false;
                 }
             },
 
@@ -3951,7 +5172,7 @@ export function buildPageAgentScript(options = {}) {
                     return;
                 }
 
-                if (this.configs.autoCompleteDocAudio && !this._docAudioBusy && (this._findPendingAudio() || this._findPendingDocument())) {
+                if (this.configs.autoCompleteDocAudio && !this._docAudioTaskGen && (this._findPendingAudio() || this._findPendingDocument())) {
                     emitLog('success', '「' + title + '」视频播放完成，继续处理本页剩余文档/音频任务点...');
                     this._videoEl = null;
                     this._tryTimes = 0;
@@ -4098,14 +5319,16 @@ export function buildPageAgentScript(options = {}) {
 
             destroy() {
                 stopped = true;
+                this._navGen++;
                 this._isPlaying = false;
                 this._playInFlight = false;
                 this._videoQuizBusy = false;
-                this._docAudioBusy = false;
+                this._docAudioTaskGen = 0;
                 this._liveTaskBusy = false;
                 this._activeAudioEl = null;
                 this._activeQuizQuestions = null;
                 this._examBatchBusy = false;
+                this._examPollBusy = false;
                 this._clearAllTimers();
                 this._clearCheckInterval();
                 clearInterval(this._examMonitorInterval);

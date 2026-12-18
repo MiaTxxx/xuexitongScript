@@ -30,6 +30,7 @@ function parseCliArgs(argv) {
         checkBrowser: false,
         web: false,
         exam: false,
+        examManual: false,
         host: '',
         port: '',
         setWebPassword: '',
@@ -47,6 +48,7 @@ function parseCliArgs(argv) {
         else if (arg === '--check-browser') opts.checkBrowser = true;
         else if (arg === '--web') opts.web = true;
         else if (arg === '--exam') opts.exam = true;
+        else if (arg === '--exam-manual') opts.examManual = true;
         else if (arg === '--host' && argv[i + 1]) opts.host = argv[++i];
         else if (arg.startsWith('--host=')) opts.host = arg.slice(7);
         else if (arg === '--port' && argv[i + 1]) opts.port = argv[++i];
@@ -72,7 +74,7 @@ function printHelp() {
   xuexitong-cli.exe --status              检测本地保存的登录状态与运行环境
   xuexitong-cli.exe --url <课程链接>      直接无头后台运行指定课程
   xuexitong-cli.exe --mode <full|v3>      指定运行模式（full=视频+DeepSeek，v3=纯视频）
-  xuexitong-cli.exe --exam [--url <考试/课程URL>]   考试辅助（本地可见窗口 · 3路共识补答空白题 · 绝不自动交卷）
+  xuexitong-cli.exe --exam [--url <考试/课程URL>] [--exam-manual]  考试辅助（默认初选+存疑双模型复核后自动翻页交卷；加 --exam-manual 改为人工交卷）
   xuexitong-cli.exe --speed <倍速>        指定播放倍速（如 1.0 / 1.5 / 2.0）
   xuexitong-cli.exe --web                 启动远程 Web 手机控制台（适合 Linux 服务器 24x7 常驻）
   xuexitong-cli.exe --host 0.0.0.0 --port 8765  指定 Web 控制台监听地址与端口
@@ -165,12 +167,21 @@ export async function main(argv = process.argv.slice(2)) {
             const shutdown = async (sig) => {
                 if (closing) return;
                 closing = true;
+                process.off('SIGINT', onSigInt);
+                process.off('SIGTERM', onSigTerm);
                 console.log(`\n收到退出信号（${sig}），正在安全保存登录态并关闭后台浏览器...`);
-                await handle.close();
-                resolve();
+                try {
+                    await handle.close();
+                } catch (err) {
+                    console.error(`[Web服务警告] 关闭过程中发生异常：${err?.message || err}`);
+                } finally {
+                    resolve();
+                }
             };
-            process.once('SIGINT', () => shutdown('SIGINT'));
-            process.once('SIGTERM', () => shutdown('SIGTERM'));
+            const onSigInt = () => { shutdown('SIGINT'); };
+            const onSigTerm = () => { shutdown('SIGTERM'); };
+            process.once('SIGINT', onSigInt);
+            process.once('SIGTERM', onSigTerm);
         });
         return;
     }
@@ -188,12 +199,21 @@ export async function main(argv = process.argv.slice(2)) {
         const donePromise = new Promise((r) => { resolveDone = r; });
         const onSigInt = () => resolveDone();
         process.once('SIGINT', onSigInt);
+        process.once('SIGTERM', onSigInt);
 
+        const examConfig = {
+            ...config,
+            mode: 'exam',
+            deepseek: {
+                ...config.deepseek,
+                ...(opts.examManual ? { examAutoNext: false, examAutoSubmit: false } : {}),
+            },
+        };
         const runner = new CourseSessionRunner({
-            config: { ...config, mode: 'exam' },
+            config: examConfig,
             courseName: '考试辅助',
             onLog: (lvl, msg) => console.log(`[${lvl}] ${msg}`),
-            onQuizAnswers: (answers, model) => console.log(`DeepSeek(${model}) 答案：${answers.map((a) => `${a.id}:${formatAnswerBrief(a, 28)}`).join('  ')}`),
+            onQuizAnswers: (answers, model) => console.log(`AI(${model}) 答案：${answers.map((a) => `${a.id}:${formatAnswerBrief(a, 28)}`).join('  ')}`),
             onQuizRecord: (rec) => {
                 try {
                     appendQuizLedgerRecord({ ...rec, userId: 'local' });
@@ -205,6 +225,10 @@ export async function main(argv = process.argv.slice(2)) {
                 const table = formatExamReviewCliTable(report);
                 if (table) console.log(table);
             },
+            onCourseCompleted: () => {
+                console.log('[success] 考试已自动交卷完成，2 秒后自动停止考试辅助并关闭浏览器...');
+                setTimeout(() => resolveDone(), 2000);
+            },
             onBrowserCrashed: () => {
                 console.log('[info] 考试辅助浏览器窗口已关闭，会话结束。');
                 resolveDone();
@@ -212,10 +236,15 @@ export async function main(argv = process.argv.slice(2)) {
         });
         try {
             await runner.startExamAssist(opts.url || '');
-            console.log('[info] 本地可见浏览器窗口已就绪：请在窗口内自行操作、核对并手动交卷；关闭浏览器窗口或按 Ctrl+C 结束辅助。');
+            console.log(
+                examConfig.deepseek.examAutoSubmit
+                    ? '[info] 本地可见浏览器窗口已就绪：进入考场后将先初选再由存疑模型复核、自动下一题，并在确认无异常未填后自动交卷（按 Ctrl+C 随时中断）。'
+                    : '[info] 本地可见浏览器窗口已就绪：请在窗口内自行操作、核对并手动交卷；关闭浏览器窗口或按 Ctrl+C 结束辅助。',
+            );
             await donePromise;
         } finally {
             process.off('SIGINT', onSigInt);
+            process.off('SIGTERM', onSigInt);
             await runner.stop();
         }
         return;

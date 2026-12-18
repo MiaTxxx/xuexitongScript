@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Bell, FolderOpen, Loader2, LogOut, RefreshCw, Save, Sparkles } from 'lucide-react';
-import type { LocalEngineStatus, PublicAppState, SafeConfigView, ServerProfile, ShellPrefs } from '../../shared/types';
+import type { LocalEngineStatus, PublicAppState, SafeConfigView, ServerProfile, ShellPrefs, SseConnectionStatus } from '../../shared/types';
 import type { createApiClient } from '../services/client';
 import { NOTIFY_PROVIDER_OPTIONS } from '../utils/format';
 
@@ -8,6 +8,7 @@ interface SettingsPageProps {
   state: PublicAppState | null;
   activeProfile: ServerProfile;
   engineStatus: LocalEngineStatus;
+  sseStatus: SseConnectionStatus;
   shellPrefs: ShellPrefs;
   api: ReturnType<typeof createApiClient>;
   onUpdateShellPrefs: (patch: Partial<ShellPrefs>) => Promise<void>;
@@ -41,6 +42,7 @@ function ToggleRow({
       <button
         type="button"
         role="switch"
+        aria-label={title}
         aria-checked={checked}
         data-checked={checked ? 'true' : 'false'}
         disabled={disabled}
@@ -55,6 +57,7 @@ export function SettingsPage({
   state,
   activeProfile,
   engineStatus,
+  sseStatus,
   shellPrefs,
   api,
   onUpdateShellPrefs,
@@ -62,11 +65,31 @@ export function SettingsPage({
   onNotify,
 }: SettingsPageProps) {
   const isAdmin = state?.user?.role === 'admin';
-  const [cfg, setCfg] = useState<SafeConfigView | null>(state?.config || null);
+  const [section, setSection] = useState('外观与主题');
+  const [search, setSearch] = useState('');
+  const [version, setVersion] = useState('');
+  useEffect(() => {
+    window.xxtDesktop.shell.getMeta().then(meta => setVersion(meta.version)).catch(() => setVersion(''));
+  }, []);
+  const sections = [
+    ['外观与主题', '浅色 深色 强调色 密度 缩放 动画 毛玻璃'],
+    ['常规与通知', '开机 系统 关闭 托盘 自动启动 置顶 Windows'],
+    ['学习偏好', '模式 视频 速度 倍速 测验 提交 文档 音频'],
+    ...(isAdmin ? [['AI 与引擎', '模型 接口 API 并发 价格 附件 考试'], ['推送通知', '服务端 渠道 Webhook']] : []),
+    ['运行环境', '服务器 数据目录 重启 退出登录 版本 关于'],
+  ];
+  const matches = sections.filter(([label, keywords]) => (label + keywords).toLowerCase().includes(search.trim().toLowerCase()));
+  const current = matches.find(([label]) => label === section)?.[0] ?? matches[0]?.[0];
+  const showSave = ['学习偏好', 'AI 与引擎', '推送通知'].includes(current);
+  const [cfg, setCfg] = useState<SafeConfigView | null>(null);
+  const [loadError, setLoadError] = useState('');
+  const [loadingCfg, setLoadingCfg] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testingAi, setTestingAi] = useState(false);
   const [testingNotify, setTestingNotify] = useState(false);
   const [restartingEngine, setRestartingEngine] = useState(false);
+  const cfgReqSeqRef = useRef(0);
+  const prevCanRecoverRef = useRef(false);
 
   // 个人偏好
   const [mode, setMode] = useState<'full' | 'v3'>('full');
@@ -83,6 +106,15 @@ export function SettingsPage({
   const [enableThinking, setEnableThinking] = useState(true);
   const [visionQuiz, setVisionQuiz] = useState<'auto' | 'always' | 'off'>('auto');
   const [quizAccuracyMode, setQuizAccuracyMode] = useState<'high' | 'standard'>('high');
+  const [examDoubtModels, setExamDoubtModels] = useState('glm-5.3-flash, minimax-m4');
+  const [examDoubtIncludeSubjective, setExamDoubtIncludeSubjective] = useState(true);
+  const [examAutoNext, setExamAutoNext] = useState(true);
+  const [examAutoSubmit, setExamAutoSubmit] = useState(true);
+  const [examSubmitRequireNoError, setExamSubmitRequireNoError] = useState(true);
+  const [examAttachmentModel, setExamAttachmentModel] = useState('');
+  const [odaConverterPath, setOdaConverterPath] = useState('');
+  const [odaProbing, setOdaProbing] = useState(false);
+  const [odaProbeInfo, setOdaProbeInfo] = useState<{ found: boolean; detectedPath: string; downloadUrl: string } | null>(null);
   const [maxConc, setMaxConc] = useState('3');
   const [autoResumeOnBoot, setAutoResumeOnBoot] = useState(true);
   const [tokenPrice, setTokenPrice] = useState('0.025');
@@ -110,38 +142,95 @@ export function SettingsPage({
     setAutoCompleteDocAudio(c.autoCompleteDocAudio !== false);
     setAutoAdvanceNoVideo(Boolean(c.autoAdvanceNoVideo));
     if (c.server) {
-      setBaseUrl(c.deepseek.baseUrl || '');
-      setModel(c.deepseek.model || '');
-      setEnableThinking(c.deepseek.enableThinking !== false);
-      setVisionQuiz(c.deepseek.visionQuiz || 'auto');
-      setQuizAccuracyMode(c.deepseek.quizAccuracyMode === 'standard' ? 'standard' : 'high');
+      const ds = c.deepseek || ({} as SafeConfigView['deepseek']);
+      const notify = c.server.notify;
+      const ev = notify?.events;
+      setBaseUrl(ds.baseUrl || '');
+      setModel(ds.model || '');
+      setEnableThinking(ds.enableThinking !== false);
+      setVisionQuiz(ds.visionQuiz || 'auto');
+      setQuizAccuracyMode(ds.quizAccuracyMode === 'standard' ? 'standard' : 'high');
+      setExamDoubtModels(
+        Array.isArray(ds.examDoubtReviewModels)
+          ? ds.examDoubtReviewModels.join(', ')
+          : 'glm-5.3-flash, minimax-m4',
+      );
+      setExamDoubtIncludeSubjective(ds.examDoubtIncludeSubjective !== false);
+      setExamAutoNext(ds.examAutoNext !== false);
+      setExamAutoSubmit(ds.examAutoSubmit !== false);
+      setExamSubmitRequireNoError(ds.examSubmitRequireNoError !== false);
+      setExamAttachmentModel(ds.examAttachmentModel || '');
+      setOdaConverterPath(c.odaConverter?.configuredPath || '');
+      if (c.odaConverter) {
+        setOdaProbeInfo({
+          found: Boolean(c.odaConverter.found),
+          detectedPath: c.odaConverter.detectedPath || '',
+          downloadUrl: c.odaConverter.downloadUrl || 'https://www.opendesign.com/guestfiles/oda_file_converter',
+        });
+      } else {
+        setOdaProbeInfo(null);
+      }
       setMaxConc(String(c.server.maxConcurrentSessions || 3));
       setAutoResumeOnBoot(c.server.autoResumeOnBoot !== false);
       setTokenPrice(String(c.server.tokenPricePerMillionUsd ?? 0.025));
-      setNotifyEnabled(Boolean(c.server.notify.enabled));
-      setNotifyProvider(c.server.notify.provider || 'pushplus');
-      setNotifyPanelUrl(c.server.notify.panelUrl || '');
-      setNotifyEvents({ ...c.server.notify.events });
+      setNotifyEnabled(Boolean(notify?.enabled));
+      setNotifyProvider(notify?.provider || 'pushplus');
+      setNotifyPanelUrl(notify?.panelUrl || '');
+      setNotifyEvents({
+        courseCompleted: ev?.courseCompleted !== false,
+        queueDispatched: ev?.queueDispatched !== false,
+        subjectiveConfirm: ev?.subjectiveConfirm !== false,
+        pausedOrError: ev?.pausedOrError !== false,
+        loginExpired: ev?.loginExpired !== false,
+      });
     }
   }, []);
 
+  const loadConfig = useCallback(async () => {
+    const seq = ++cfgReqSeqRef.current;
+    setLoadingCfg(true);
+    setLoadError('');
+    try {
+      const fresh = await api.getConfig();
+      if (seq === cfgReqSeqRef.current) {
+        hydrateFrom(fresh);
+      }
+    } catch (err) {
+      if (seq === cfgReqSeqRef.current) {
+        setLoadError(err instanceof Error ? err.message : '读取配置失败，请重试');
+      }
+    } finally {
+      if (seq === cfgReqSeqRef.current) {
+        setLoadingCfg(false);
+      }
+    }
+  }, [api, hydrateFrom]);
+
   // 每次进入设置页或切换环境/代管账号时主动拉取最新服务端配置，并清空未提交的敏感输入
   useEffect(() => {
-    let cancelled = false;
+    setCfg(null);
+    setLoadError('');
     setApiKey('');
     setNotifyTarget('');
-    api
-      .getConfig()
-      .then((fresh) => {
-        if (!cancelled) hydrateFrom(fresh);
-      })
-      .catch(() => {
-        // ignore; handled when profile reconnects
-      });
+    setOdaConverterPath('');
+    setOdaProbeInfo(null);
+    loadConfig();
     return () => {
-      cancelled = true;
+      cfgReqSeqRef.current++;
     };
-  }, [api, hydrateFrom]);
+  }, [loadConfig]);
+
+  // 当首次拉取因引擎重启或网络抖动失败后，仅在连接/引擎状态从不可用恢复为可用的上升沿自动重试一次，绝不死循环请求
+  const canAutoRecover = activeProfile.kind === 'local'
+    ? engineStatus.state === 'ready'
+    : sseStatus === 'connected';
+  useEffect(() => {
+    const wasReady = prevCanRecoverRef.current;
+    prevCanRecoverRef.current = canAutoRecover;
+    if (!wasReady && canAutoRecover && !cfg && !loadingCfg && loadError) {
+      loadConfig();
+    }
+  }, [canAutoRecover, cfg, loadingCfg, loadError, loadConfig]);
 
   const handleSaveBackend = async () => {
     setSaving(true);
@@ -170,7 +259,14 @@ export function SettingsPage({
           enableThinking,
           visionQuiz,
           quizAccuracyMode,
+          examDoubtReviewModels: examDoubtModels.split(/[,\n，]+/).map((s) => s.trim()).filter(Boolean),
+          examDoubtIncludeSubjective,
+          examAutoNext,
+          examAutoSubmit,
+          examSubmitRequireNoError,
+          examAttachmentModel: examAttachmentModel.trim(),
         };
+        payload.odaConverterPath = odaConverterPath.trim();
         payload.notify = {
           enabled: notifyEnabled,
           provider: notifyProvider,
@@ -232,7 +328,7 @@ export function SettingsPage({
   const providerInfo = NOTIFY_PROVIDER_OPTIONS.find((p) => p.value === notifyProvider) || NOTIFY_PROVIDER_OPTIONS[0];
 
   return (
-    <div className="flex flex-col gap-5 pb-6 max-w-[860px]">
+    <div className="flex flex-col gap-5 pb-6 settings-page max-w-[1140px]">
       <div className="flex items-center justify-between gap-3">
         <div>
           <h1 className="text-[20px] font-semibold m-0 tracking-tight">设置</h1>
@@ -240,27 +336,52 @@ export function SettingsPage({
             当前环境：{activeProfile.name}（{activeProfile.kind === 'local' ? '本地隔离引擎' : activeProfile.baseUrl}）
           </p>
         </div>
-        <button type="button" className="fl-btn fl-btn-primary" onClick={handleSaveBackend} disabled={saving || !cfg}>
+        {showSave && <button type="button" className="fl-btn fl-btn-primary" onClick={handleSaveBackend} disabled={saving || !cfg}>
           {saving ? <Loader2 size={14} className="animate-spin" /> : <Save size={14} />}
           保存账号与引擎设置
-        </button>
+        </button>}
       </div>
 
-      {/* 一、桌面客户端原生设置（即时生效） */}
-      <section className="flex flex-col gap-2">
+      {!cfg && loadError && (
+        <div
+          className="fl-card px-4 py-2.5 flex items-center justify-between gap-3 text-[12.5px]"
+          style={{ background: 'var(--fl-err-soft)', color: 'var(--fl-err)' }}
+        >
+          <span className="truncate">加载服务端配置失败：{loadError}</span>
+          <button type="button" className="fl-btn fl-btn-sm shrink-0" onClick={loadConfig} disabled={loadingCfg}>
+            <RefreshCw size={12} className={loadingCfg ? 'animate-spin' : ''} />
+            重新加载
+          </button>
+        </div>
+      )}
+
+      <div className="settings-layout">
+        <nav className="flex flex-col gap-1" aria-label="设置分类">
+          <input type="search" className="fl-input mb-2" aria-label="搜索设置分类" placeholder="搜索设置" value={search} onChange={event => setSearch(event.target.value)} />
+          {matches.map(([label]) => (
+            <button type="button" key={label} aria-current={current === label ? 'page' : undefined}
+              className={current === label ? 'fl-nav-item active' : 'fl-nav-item'} onClick={() => setSection(label)}>
+              {label}
+            </button>
+          ))}
+        </nav>
+        <div className="min-w-0">
+          {!current && <p className="fl-caption">没有匹配的设置分类</p>}
+      <section className="flex flex-col gap-2" hidden={current !== '外观与主题'}>
         <h2 className="text-[13px] font-semibold m-0 px-0.5" style={{ color: 'var(--fl-text-secondary)' }}>
-          桌面端外观与系统集成（立即生效）
+          外观与主题 · 立即生效
         </h2>
         <div className="fl-card divide-y" style={{ borderColor: 'var(--fl-border)' }}>
           <div className="flex items-center justify-between gap-4 px-4 py-3">
             <div>
               <div className="text-[13px] font-medium">应用主题</div>
               <div className="text-[11.5px]" style={{ color: 'var(--fl-text-tertiary)' }}>
-                Windows 11 原生 Fluent 视觉风格，默认浅色
+                浅色、深色或跟随系统
               </div>
             </div>
             <select
               className="fl-select !w-[150px]"
+              aria-label="应用主题"
               value={shellPrefs.theme}
               onChange={(e) => onUpdateShellPrefs({ theme: e.target.value as ShellPrefs['theme'] })}
             >
@@ -269,6 +390,36 @@ export function SettingsPage({
               <option value="system">跟随系统</option>
             </select>
           </div>
+          <label className="study-row">强调色
+            <select className="fl-select !w-[150px]" value={shellPrefs.accent}
+              onChange={e => onUpdateShellPrefs({ accent: e.target.value as ShellPrefs['accent'] })}>
+              <option value="blue">冰川蓝</option>
+              <option value="indigo">鸢尾紫</option>
+              <option value="teal">湖水青</option>
+            </select>
+          </label>
+          <label className="study-row">界面密度
+            <select className="fl-select !w-[150px]" value={shellPrefs.density}
+              onChange={e => onUpdateShellPrefs({ density: e.target.value as ShellPrefs['density'] })}>
+              <option value="compact">紧凑</option>
+              <option value="standard">标准</option>
+              <option value="spacious">宽松</option>
+            </select>
+          </label>
+          <label className="study-row">内容缩放
+            <select className="fl-select !w-[150px]" value={shellPrefs.scale}
+              onChange={e => onUpdateShellPrefs({ scale: Number(e.target.value) as ShellPrefs['scale'] })}>
+              {[90, 100, 110, 125].map(size => <option key={size} value={size}>{size}%</option>)}
+            </select>
+          </label>
+          <ToggleRow title="毛玻璃效果" checked={shellPrefs.glass} onChange={glass => onUpdateShellPrefs({ glass })} />
+          <ToggleRow title="减少动画" checked={shellPrefs.reduceMotion} onChange={reduceMotion => onUpdateShellPrefs({ reduceMotion })} />
+        </div>
+      </section>
+
+      <section hidden={current !== '常规与通知'} className="flex flex-col gap-2">
+        <h2>常规与通知 · 立即生效</h2>
+        <div className="fl-card divide-y">
 
           <div className="flex items-center justify-between gap-4 px-4 py-3" style={{ borderColor: 'var(--fl-border)' }}>
             <div>
@@ -317,7 +468,7 @@ export function SettingsPage({
                 {(
                   [
                     ['courseCompleted', '课程完成'],
-                    ['queueDispatched', '自动接力开刷'],
+                    ['queueDispatched', '自动接力启动'],
                     ['subjectiveConfirm', '主观题待确认'],
                     ['pausedOrError', '异常暂停 / 退出'],
                     ['loginExpired', '登录态失效'],
@@ -343,10 +494,10 @@ export function SettingsPage({
         </div>
       </section>
 
-      {/* 二、当前账号刷课偏好 */}
-      <section className="flex flex-col gap-2">
+      {/* 二、当前账号学习偏好 */}
+      <section className="flex flex-col gap-2" hidden={current !== '学习偏好'}>
         <h2 className="text-[13px] font-semibold m-0 px-0.5" style={{ color: 'var(--fl-text-secondary)' }}>
-          当前账号刷课与测验偏好（{state?.targetUser?.displayName || '—'} · 保存后立即热同步）
+          当前账号学习与测验偏好（{state?.targetUser?.displayName || '—'} · 保存后立即热同步）
         </h2>
         <div className="fl-card divide-y" style={{ borderColor: 'var(--fl-border)' }}>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 px-4 py-3">
@@ -406,7 +557,7 @@ export function SettingsPage({
       {/* 三、管理员全局 AI 与引擎设置 */}
       {isAdmin && (
         <>
-          <section className="flex flex-col gap-2">
+          <section className="flex flex-col gap-2" hidden={current !== 'AI 与引擎'}>
             <div className="flex items-center justify-between px-0.5">
               <h2 className="text-[13px] font-semibold m-0" style={{ color: 'var(--fl-text-secondary)' }}>
                 全局 AI 接口与共识策略（OpenAI 兼容）
@@ -492,10 +643,127 @@ export function SettingsPage({
                   </label>
                 </div>
               </div>
+              <div className="pt-2 border-t flex flex-col gap-2.5" style={{ borderColor: 'var(--fl-border)' }}>
+                <div>
+                  <label className="block text-[12px] mb-1" style={{ color: 'var(--fl-text-secondary)' }}>
+                    考试存疑接力复核模型（英文逗号分隔，仅对初选存疑/主观题按顺序逐轮调用）
+                  </label>
+                  <input
+                    className="fl-input"
+                    placeholder="glm-5.3-flash, minimax-m4"
+                    value={examDoubtModels}
+                    onChange={(e) => setExamDoubtModels(e.target.value)}
+                  />
+                </div>
+                <div className="flex flex-wrap gap-x-5 gap-y-2 text-[12.5px]">
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input type="checkbox" checked={examDoubtIncludeSubjective} onChange={(e) => setExamDoubtIncludeSubjective(e.target.checked)} />
+                    所有题型含主观题都纳入存疑复核
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input type="checkbox" checked={examAutoNext} onChange={(e) => setExamAutoNext(e.target.checked)} />
+                    考试默认自动下一题 / 下一页
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input type="checkbox" checked={examAutoSubmit} onChange={(e) => setExamAutoSubmit(e.target.checked)} />
+                    考试复核达标后自动交卷
+                  </label>
+                  <label className="flex items-center gap-2 cursor-pointer">
+                    <input type="checkbox" checked={examSubmitRequireNoError} onChange={(e) => setExamSubmitRequireNoError(e.target.checked)} />
+                    交卷前要求无未填异常（error=0）
+                  </label>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                  <div>
+                    <label className="block text-[12px] mb-1" style={{ color: 'var(--fl-text-secondary)' }}>
+                      附件/CAD/代码生成模型（可选，留空自动复用最强已配模型）
+                    </label>
+                    <input
+                      className="fl-input"
+                      placeholder="留空自动使用复核首模型（如 glm-5.3-flash）"
+                      value={examAttachmentModel}
+                      onChange={(e) => setExamAttachmentModel(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[12px] mb-1" style={{ color: 'var(--fl-text-secondary)' }}>
+                      ODA File Converter 路径（免费 .dxf → .dwg 转换，留空自动探测）
+                    </label>
+                    <div className="flex items-center gap-1.5">
+                      <input
+                        className="fl-input"
+                        placeholder="留空自动探测 ODAFileConverter.exe"
+                        value={odaConverterPath}
+                        onChange={(e) => setOdaConverterPath(e.target.value)}
+                      />
+                      {activeProfile.kind === 'local' && (
+                        <button
+                          type="button"
+                          className="fl-btn fl-btn-sm shrink-0"
+                          onClick={async () => {
+                            const picked = await window.xxtDesktop.shell.pickLocalFile({
+                              title: '选择 ODAFileConverter',
+                              filters: [{ name: '可执行程序', extensions: ['exe'] }],
+                            });
+                            if (!picked.canceled && picked.filePath) {
+                              setOdaConverterPath(picked.filePath);
+                            }
+                          }}
+                        >
+                          浏览
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className="fl-btn fl-btn-sm shrink-0"
+                        disabled={odaProbing}
+                        onClick={async () => {
+                          setOdaProbing(true);
+                          try {
+                            const info = await api.getOdaStatus(odaConverterPath.trim());
+                            setOdaProbeInfo(info);
+                            onNotify(info.found ? 'ok' : 'info', info.found ? `已检测到 ODA：${info.detectedPath}` : '未检测到 ODA File Converter，可点击下方官方免费下载');
+                          } catch (err) {
+                            onNotify('err', err instanceof Error ? err.message : '探测 ODA 失败');
+                          } finally {
+                            setOdaProbing(false);
+                          }
+                        }}
+                      >
+                        {odaProbing ? <Loader2 size={12} className="animate-spin" /> : '探测'}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div
+                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-[8px] text-[11.5px]"
+                  style={{
+                    background: odaProbeInfo?.found ? 'var(--fl-ok-soft)' : 'var(--fl-card-subtle)',
+                    color: odaProbeInfo?.found ? 'var(--fl-ok)' : 'var(--fl-text-secondary)',
+                  }}
+                >
+                  <span className="truncate">
+                    {odaProbeInfo?.found
+                      ? `ODA 已就绪（CAD 题将自动产出 AutoCAD 2018 .dwg）：${odaProbeInfo.detectedPath}`
+                      : '未检测到 ODA File Converter：CAD 题仍可生成标准 .dxf 并预览，安装免费的 ODA 后可自动转为 .dwg'}
+                  </span>
+                  <button
+                    type="button"
+                    className="fl-btn fl-btn-sm shrink-0"
+                    onClick={() =>
+                      window.xxtDesktop.shell.openExternal(
+                        odaProbeInfo?.downloadUrl || 'https://www.opendesign.com/guestfiles/oda_file_converter',
+                      )
+                    }
+                  >
+                    下载免费 ODA 转换器
+                  </button>
+                </div>
+              </div>
             </div>
           </section>
 
-          <section className="flex flex-col gap-2">
+          <section className="flex flex-col gap-2" hidden={current !== '推送通知'}>
             <div className="flex items-center justify-between px-0.5">
               <h2 className="text-[13px] font-semibold m-0" style={{ color: 'var(--fl-text-secondary)' }}>
                 服务端第三方推送通知（7 渠道）
@@ -540,7 +808,7 @@ export function SettingsPage({
                 {(
                   [
                     ['courseCompleted', '课程全部完成'],
-                    ['queueDispatched', '队列接力开刷'],
+                    ['queueDispatched', '队列接力启动'],
                     ['subjectiveConfirm', '主观题待确认'],
                     ['pausedOrError', '暂停或异常拦截'],
                     ['loginExpired', '登录态失效'],
@@ -562,7 +830,7 @@ export function SettingsPage({
       )}
 
       {/* 四、运行环境管理 */}
-      <section className="flex flex-col gap-2">
+      <section className="flex flex-col gap-2" hidden={current !== '运行环境'}>
         <h2 className="text-[13px] font-semibold m-0 px-0.5" style={{ color: 'var(--fl-text-secondary)' }}>
           {activeProfile.kind === 'local' ? '本地隔离引擎' : '当前远程会话'}
         </h2>
@@ -628,7 +896,10 @@ export function SettingsPage({
             </>
           )}
         </div>
+        {version && <p className="fl-caption">学习通桌面端 · v{version}</p>}
       </section>
+        </div>
+      </div>
     </div>
   );
 }

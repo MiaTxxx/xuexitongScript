@@ -109,8 +109,10 @@ export const SESSION_STATE_META: Record<string, { label: string; tone: 'ok' | 'i
   quiz_submitting: { label: '测验提交中', tone: 'info' },
   waiting_confirm: { label: '等待确认提交', tone: 'warn' },
   exam_waiting: { label: '等待进入考场', tone: 'warn' },
-  exam_assist: { label: '考试 3 路共识填答中', tone: 'info' },
-  exam_ready: { label: '已交还控制权 · 待人工交卷', tone: 'ok' },
+  exam_assist: { label: '初选 + 存疑接力复核中', tone: 'info' },
+  exam_ready: { label: '当前屏已完成 · 等待收尾', tone: 'ok' },
+  exam_submitting: { label: '复核通过 · 自动交卷中', tone: 'info' },
+  exam_submitted: { label: '已完成自动交卷', tone: 'ok' },
   stopped: { label: '已暂停 / 停止', tone: 'err' },
   completed: { label: '课程已全部完成', tone: 'ok' },
   crashed: { label: '浏览器已退出', tone: 'err' },
@@ -120,13 +122,26 @@ export function getSessionStateMeta(state?: string) {
   return SESSION_STATE_META[state || 'idle'] || { label: state || '未知', tone: 'neutral' as const };
 }
 
-export const TIER_ORDER = ['error', 'arbitrated', 'majority', 'subjective', 'skipped_draft', 'unanimous'] as const;
+export const TIER_ORDER = [
+  'upload_manual',
+  'upload_pending',
+  'error',
+  'arbitrated',
+  'majority',
+  'subjective',
+  'upload_done',
+  'skipped_draft',
+  'unanimous',
+] as const;
 
 export const TIER_META: Record<string, { label: string; tone: 'ok' | 'info' | 'warn' | 'err' | 'neutral'; border: string }> = {
+  upload_manual: { label: '附件需人工', tone: 'err', border: 'var(--fl-err)' },
+  upload_pending: { label: '附件待确认', tone: 'warn', border: 'var(--fl-warn)' },
   error: { label: '异常未填', tone: 'err', border: 'var(--fl-err)' },
   arbitrated: { label: '平票仲裁', tone: 'err', border: 'var(--fl-err)' },
   majority: { label: '2:1 多数决', tone: 'warn', border: 'var(--fl-warn)' },
   subjective: { label: '主观题', tone: 'info', border: 'var(--fl-info)' },
+  upload_done: { label: '附件已上传', tone: 'ok', border: 'var(--fl-ok)' },
   skipped_draft: { label: '草稿跳过', tone: 'neutral', border: 'var(--fl-border-strong)' },
   unanimous: { label: '3:0 全一致', tone: 'ok', border: 'var(--fl-ok)' },
 };

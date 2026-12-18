@@ -45,6 +45,7 @@ export class LocalEngineManager {
     this.restartAttempts = 0;
     this.restartTimer = null;
     this.startPromise = null;
+    this.stopPromise = null;
     this.runtimeRoot = join(app.getPath('userData'), 'engine');
     this.runtimeSrcDir = join(this.runtimeRoot, 'src');
     this.runtimeDataDir = join(this.runtimeRoot, 'data');
@@ -180,7 +181,15 @@ export class LocalEngineManager {
     return true;
   }
 
+  awaitRunningStart() {
+    if (!this.startPromise) return Promise.resolve(this.getStatus());
+    return this.startPromise.catch(() => this.getStatus());
+  }
+
   async start() {
+    if (this.stopPromise) {
+      await this.stopPromise.catch(() => {});
+    }
     if (this.status.state === 'ready' && this.worker && this.sessionCookie) {
       return this.getStatus();
     }
@@ -277,11 +286,15 @@ export class LocalEngineManager {
         });
 
         child.once('exit', (code) => {
-          if (this.worker === child) {
+          const wasCurrent = this.worker === child;
+          if (wasCurrent) {
             this.worker = null;
           }
           if (!settled) {
             finishErr(new Error(`本地引擎提前退出（code=${code}）`));
+            return;
+          }
+          if (!wasCurrent) {
             return;
           }
           this.sessionCookie = '';
@@ -316,12 +329,24 @@ export class LocalEngineManager {
         dataDir: readyMsg.dataDir || this.runtimeDataDir,
       });
 
+      if (this.stopping) {
+        await this._terminateWorker();
+        return this.getStatus();
+      }
+
       await this.ensureAuthenticated();
+      if (this.stopping) {
+        await this._terminateWorker();
+        return this.getStatus();
+      }
       this.restartAttempts = 0;
       this._setStatus({ state: 'ready', error: '' });
       return this.getStatus();
     } catch (err) {
-      await this.stop().catch(() => {});
+      await this._terminateWorker();
+      if (this.stopping) {
+        return this.getStatus();
+      }
       this._setStatus({
         state: 'error',
         port: null,
@@ -333,52 +358,64 @@ export class LocalEngineManager {
     }
   }
 
-  async stop() {
-    this.stopping = true;
-    if (this.restartTimer) {
-      clearTimeout(this.restartTimer);
-      this.restartTimer = null;
-    }
+  async _terminateWorker() {
     const child = this.worker;
     this.worker = null;
     this.sessionCookie = '';
+    if (!child) return;
+    await new Promise((resolveStop) => {
+      let done = false;
+      let exitGraceTimer = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        clearTimeout(exitGraceTimer);
+        resolveStop();
+      };
+      const timer = setTimeout(() => {
+        try { child.kill(); } catch { /* ignore */ }
+        finish();
+      }, 10500);
 
-    if (child) {
-      await new Promise((resolveStop) => {
-        let done = false;
-        let exitGraceTimer = null;
-        const finish = () => {
-          if (done) return;
-          done = true;
-          clearTimeout(timer);
-          clearTimeout(exitGraceTimer);
-          resolveStop();
-        };
-        const timer = setTimeout(() => {
-          try { child.kill(); } catch { /* ignore */ }
-          finish();
-        }, 10500);
-
-        child.on('message', (msg) => {
-          if (msg?.type === 'shutdown-done' && !exitGraceTimer) {
-            // 等待 worker 自行 exit(0) 释放句柄，超时则强杀并留出短暂内核回收窗口
-            exitGraceTimer = setTimeout(() => {
-              try { child.kill(); } catch { /* ignore */ }
-              setTimeout(finish, 180);
-            }, 800);
-          }
-        });
-        child.once('exit', () => finish());
-        try {
-          child.postMessage({ type: 'shutdown' });
-        } catch {
-          try { child.kill(); } catch { /* ignore */ }
-          finish();
+      child.on('message', (msg) => {
+        if (msg?.type === 'shutdown-done' && !exitGraceTimer) {
+          exitGraceTimer = setTimeout(() => {
+            try { child.kill(); } catch { /* ignore */ }
+            setTimeout(finish, 180);
+          }, 800);
         }
       });
-    }
+      child.once('exit', () => finish());
+      try {
+        child.postMessage({ type: 'shutdown' });
+      } catch {
+        try { child.kill(); } catch { /* ignore */ }
+        finish();
+      }
+    });
+  }
 
-    this._setStatus({ state: 'stopped', port: null, pid: null, authenticated: false });
+  async stop() {
+    if (this.stopPromise) {
+      return this.stopPromise;
+    }
+    this.stopPromise = (async () => {
+      this.stopping = true;
+      if (this.restartTimer) {
+        clearTimeout(this.restartTimer);
+        this.restartTimer = null;
+      }
+      await this._terminateWorker();
+      if (this.startPromise) {
+        await this.startPromise.catch(() => {});
+        await this._terminateWorker();
+      }
+      this._setStatus({ state: 'stopped', port: null, pid: null, authenticated: false });
+    })().finally(() => {
+      this.stopPromise = null;
+    });
+    return this.stopPromise;
   }
 
   async restart() {

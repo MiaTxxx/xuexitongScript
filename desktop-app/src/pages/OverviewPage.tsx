@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { ClipboardCheck, Loader2, RefreshCw, ScanSearch } from 'lucide-react';
 import type { OverviewResponse, PublicAppState } from '../../shared/types';
+import { UserAvatar } from '../components/GlacierVisuals';
 import type { createApiClient } from '../services/client';
 import { formatDateTime } from '../utils/format';
 
@@ -143,13 +144,16 @@ export function OverviewPage({ state, api, onNotify }: OverviewPageProps) {
           <div className="text-[13px]">暂无体检数据，请点击「扫描当前账号」。</div>
         </div>
       ) : (
-        userEntries.map((entry) => (
+        userEntries.map((entry) => {
+          const entryCourses = Array.isArray(entry.courses) ? entry.courses : [];
+          return (
           <div key={entry.userId} className="fl-card overflow-hidden">
             <div className="px-4 py-2.5 border-b flex items-center justify-between gap-2" style={{ borderColor: 'var(--fl-border)' }}>
               <div className="flex items-center gap-2">
+                <UserAvatar name={entry.displayName} seed={entry.userId} size={24} />
                 <span className="font-semibold text-[13.5px]">{entry.displayName}</span>
                 <span className="text-[12px]" style={{ color: 'var(--fl-text-tertiary)' }}>({entry.userId})</span>
-                <span className="fl-badge">{entry.courses.length} 门课</span>
+                <span className="fl-badge">{entryCourses.length} 门课</span>
               </div>
               <span className="text-[11.5px]" style={{ color: 'var(--fl-text-tertiary)' }}>
                 {entry.scannedAt ? `扫描于 ${formatDateTime(entry.scannedAt)}` : '尚未扫描'}
@@ -162,18 +166,18 @@ export function OverviewPage({ state, api, onNotify }: OverviewPageProps) {
               </div>
             )}
 
-            {entry.courses.length === 0 ? (
+            {entryCourses.length === 0 ? (
               <div className="px-4 py-6 text-[12.5px] text-center" style={{ color: 'var(--fl-text-tertiary)' }}>
                 {entry.hasChaoxingCookies ? '暂无缓存课程，点击上方扫描按钮获取' : '该账号尚未绑定学习通 Cookie'}
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3 p-3.5">
-                {entry.courses.map((c, idx) => {
+                {entryCourses.map((c, idx) => {
                   const pct = Math.max(0, Math.min(100, Number(c.percent || 0)));
                   return (
                     <div
                       key={`${c.name}_${idx}`}
-                      className="rounded-[7px] border p-3 flex flex-col gap-2"
+                      className="fl-card-hover rounded-[10px] border p-3.5 flex flex-col gap-2 transition-all"
                       style={{ borderColor: 'var(--fl-border)', background: 'var(--fl-card-subtle)' }}
                     >
                       <div className="flex items-start justify-between gap-2">
@@ -198,7 +202,10 @@ export function OverviewPage({ state, api, onNotify }: OverviewPageProps) {
                         <div className="fl-progress">
                           <div
                             className="fl-progress-bar"
-                            style={{ width: `${pct}%`, background: pct >= 100 ? 'var(--fl-ok)' : 'var(--fl-accent)' }}
+                            style={{
+                              width: `${pct}%`,
+                              background: pct >= 100 ? 'linear-gradient(90deg, #10b981, #0ea5e9)' : undefined,
+                            }}
                           />
                         </div>
                       </div>
@@ -215,7 +222,8 @@ export function OverviewPage({ state, api, onNotify }: OverviewPageProps) {
               </div>
             )}
           </div>
-        ))
+          );
+        })
       )}
     </div>
   );

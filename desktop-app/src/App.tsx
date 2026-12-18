@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertCircle, Loader2, Lock, RefreshCw, WifiOff } from 'lucide-react';
+import { AlertCircle, Copy, Loader2, Lock, RefreshCw, WifiOff, X } from 'lucide-react';
 import type {
   LocalEngineStatus,
   NavTab,
@@ -8,7 +8,9 @@ import type {
   ShellPrefs,
   SseConnectionStatus,
 } from '../shared/types';
+import { GlacierBackdrop } from './components/GlacierVisuals';
 import { RemoteLoginModal } from './components/RemoteLoginModal';
+import { applyAppearance } from './utils/appearance';
 import { Sidebar } from './components/Sidebar';
 import { TitleBar } from './components/TitleBar';
 import { ToastStack, type ToastMessage } from './components/Toast';
@@ -24,6 +26,11 @@ import { createApiClient } from './services/client';
 
 const DEFAULT_PREFS: ShellPrefs = {
   theme: 'light',
+  density: 'standard',
+  accent: 'blue',
+  scale: 100,
+  reduceMotion: false,
+  glass: true,
   closeBehavior: 'tray',
   openAtLogin: false,
   notifyEnabled: true,
@@ -56,22 +63,30 @@ export function App() {
   ]);
   const [activeProfileId, setActiveProfileId] = useState('local');
   const [actAs, setActAs] = useState('');
+  const [mini, setMini] = useState(false);
+  const mainRef = useRef<HTMLElement>(null);
   const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
+  useEffect(() => { mainRef.current?.scrollTo(0, 0); }, [activeTab]);
   const [shellPrefs, setShellPrefs] = useState<ShellPrefs>(DEFAULT_PREFS);
   const [engineStatus, setEngineStatus] = useState<LocalEngineStatus>(DEFAULT_ENGINE);
   const [sseStatus, setSseStatus] = useState<SseConnectionStatus>('connecting');
   const [sseDetail, setSseDetail] = useState('');
   const [appState, setAppState] = useState<PublicAppState | null>(null);
+  const recentRef = useRef<{ key: string; courses: Array<{
+    name: string; started: number; finished?: number; totalUnits?: number;
+  }> }>({ key: '', courses: [] });
   const [modalState, setModalState] = useState<{ open: boolean; mode: 'create' | 'edit' | 'login'; profile: ServerProfile | null }>({
     open: false,
     mode: 'create',
     profile: null,
   });
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [selfResetCred, setSelfResetCred] = useState<{ profileName: string; userId: string; password: string } | null>(null);
   const toastSeq = useRef(1);
   const toastTimersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
   const activeProfileRef = useRef('local');
   const actAsRef = useRef('');
+  const switchSeqRef = useRef(0);
 
   const syncActiveRefs = useCallback((profileId: string, nextActAs: string) => {
     activeProfileRef.current = profileId;
@@ -88,6 +103,13 @@ export function App() {
     };
   }, []);
 
+  useEffect(() => window.xxtDesktop.window.onMiniClosed(() => setMini(false)), []);
+  useEffect(() => {
+    if (mini && (activeTab !== 'dashboard' || !appState || sseStatus !== 'connected' || appState.session.mode === 'exam')) {
+      void window.xxtDesktop.window.setMini(false);
+    }
+  }, [mini, activeTab, appState, sseStatus]);
+
   const notify = useCallback((tone: 'ok' | 'err' | 'info', text: string) => {
     const id = toastSeq.current++;
     setToasts((prev) => [...prev.slice(-3), { id, tone, text }]);
@@ -97,6 +119,8 @@ export function App() {
     }, 3600);
     toastTimersRef.current.add(timer);
   }, []);
+
+  useEffect(() => applyAppearance(shellPrefs), [shellPrefs]);
 
   // 应用 Windows 11 Fluent 主题（light / dark / system）
   useEffect(() => {
@@ -142,6 +166,24 @@ export function App() {
 
     const offState = window.xxtDesktop.sse.onState((payload) => {
       if (payload.profileId === activeProfileRef.current && payload.actAs === actAsRef.current) {
+        // 仅记录当前账号在本次连接期间观察到的课程，不保存课程链接。
+        const { session, targetUser } = payload.state;
+        const key = JSON.stringify([payload.profileId, targetUser.id, payload.state.login.userName]);
+        if (key !== recentRef.current.key) recentRef.current = { key, courses: [] };
+        const { courses } = recentRef.current;
+        const current = courses[0];
+        if (session.active && session.mode !== 'exam' && session.courseName) {
+          const name = session.courseName;
+          const started = current?.name === name && !current.finished ? current.started : Date.now();
+          const totalUnits = session.telemetry?.totalUnits || session.courseProgress?.totalUnits;
+          recentRef.current.courses = [{ name, started, totalUnits }, ...courses.filter(item => item.name !== name)].slice(0, 4);
+        } else if (current && !current.finished) {
+          if (session.lastCompleted?.courseName === current.name) {
+            recentRef.current.courses = [{ ...current, finished: Date.now() }, ...courses.slice(1)];
+          } else {
+            recentRef.current.courses = courses.slice(1);
+          }
+        }
         setAppState(payload.state);
         setSseStatus('connected');
         setSseDetail('');
@@ -160,8 +202,11 @@ export function App() {
     const offPrefs = window.xxtDesktop.shell.onPrefsChanged((p) => setShellPrefs(p));
     const offNav = window.xxtDesktop.window.onNavigate((tab) => setActiveTab(tab));
     const offActive = window.xxtDesktop.window.onActiveChanged((a) => {
-      const changed = a.activeProfileId !== activeProfileRef.current || a.actAs !== actAsRef.current;
+      const changed = Boolean(a.reset) || a.activeProfileId !== activeProfileRef.current || a.actAs !== actAsRef.current;
       syncActiveRefs(a.activeProfileId, a.actAs);
+      window.xxtDesktop.profile.list().then((r) => {
+        if (mounted) setProfiles(r.profiles);
+      }).catch(() => {});
       if (changed) {
         setAppState(null);
         setSseStatus('connecting');
@@ -184,7 +229,7 @@ export function App() {
     () => profiles.find((p) => p.id === activeProfileId) || profiles[0],
     [profiles, activeProfileId],
   );
-  const isLocal = activeProfile?.kind === 'local';
+  const isLocal = activeProfileId === 'local';
   const api = useMemo(() => createApiClient(activeProfileId, actAs), [activeProfileId, actAs]);
 
   const handleSelectProfile = useCallback(async (id: string, force = false) => {
@@ -196,17 +241,27 @@ export function App() {
       }
       return;
     }
-    const targetActAs = id === activeProfileRef.current ? actAsRef.current : '';
+    const seq = ++switchSeqRef.current;
+    const prevProfileId = activeProfileRef.current;
+    const prevActAs = actAsRef.current;
+    const targetActAs = id === prevProfileId ? prevActAs : '';
     syncActiveRefs(id, targetActAs);
     setAppState(null);
     setSseStatus('connecting');
     setSseDetail('');
-    const res = await window.xxtDesktop.profile.activate(id);
-    syncActiveRefs(res.activeProfileId, res.actAs);
-    if (res.actAs !== targetActAs) {
-      await window.xxtDesktop.sse.subscribe(res.activeProfileId, res.actAs);
+    try {
+      const res = await window.xxtDesktop.profile.activate(id);
+      if (seq !== switchSeqRef.current) return;
+      syncActiveRefs(res.activeProfileId, res.actAs);
+      if (res.actAs !== targetActAs) {
+        await window.xxtDesktop.sse.subscribe(res.activeProfileId, res.actAs);
+      }
+    } catch (err) {
+      if (seq !== switchSeqRef.current) return;
+      syncActiveRefs(prevProfileId, prevActAs);
+      notify('err', err instanceof Error ? err.message : '切换环境失败');
     }
-  }, [sseStatus, syncActiveRefs]);
+  }, [notify, sseStatus, syncActiveRefs]);
 
   const handleDeleteProfile = useCallback(
     async (p: ServerProfile) => {
@@ -268,7 +323,8 @@ export function App() {
   const showRemoteAuth = !isLocal && sseStatus === 'auth_required';
 
   return (
-    <div className="flex flex-col w-full h-full overflow-hidden" style={{ background: 'var(--fl-mica)' }}>
+    <div data-mini={mini} className="glacier-shell flex flex-col w-full h-full overflow-hidden">
+      <GlacierBackdrop />
       <TitleBar
         profiles={profiles}
         activeProfileId={activeProfileId}
@@ -287,7 +343,7 @@ export function App() {
         onCycleTheme={handleCycleTheme}
       />
 
-      <div className="flex flex-1 min-h-0 overflow-hidden">
+      <div className="relative z-10 flex flex-1 min-h-0 overflow-hidden">
         <Sidebar
           activeTab={activeTab}
           onSelectTab={setActiveTab}
@@ -297,13 +353,76 @@ export function App() {
           isLocal={isLocal}
         />
 
-        {/* Win11 Fluent 圆角内容主画布 */}
-        <main
-          className="flex-1 min-w-0 h-full overflow-y-auto px-6 py-5 rounded-tl-[10px] border-t border-l"
-          style={{ background: 'var(--fl-canvas)', borderColor: 'var(--fl-border)' }}
+        {/* 冰川磨砂玻璃内容主画布 */}
+        <main ref={mainRef}
+          className="fl-canvas-surface flex-1 min-w-0 h-full overflow-y-auto px-6 py-5 rounded-tl-[16px] border-t border-l"
+          style={{ borderColor: 'var(--fl-border)' }}
         >
+          {/* 管理员重置自身密码凭据保留条（即使触发重登也始终可见） */}
+          {selfResetCred && (
+            <div
+              className="mb-3 fl-card px-4 py-3 flex flex-wrap items-center justify-between gap-3 border-l-4 selectable"
+              style={{ borderLeftColor: 'var(--fl-ok)', background: 'var(--fl-ok-soft)' }}
+            >
+              <div className="text-[12.5px]">
+                <div className="font-semibold" style={{ color: 'var(--fl-ok)' }}>
+                  已重置「{selfResetCred.profileName}」当前管理员密码（请妥善保存）
+                </div>
+                <div className="font-mono mt-1">
+                  用户名：<strong>{selfResetCred.userId}</strong> &nbsp;·&nbsp; 新密码：<strong>{selfResetCred.password}</strong>
+                </div>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  className="fl-btn fl-btn-sm"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(`用户名：${selfResetCred.userId}\n密码：${selfResetCred.password}`);
+                      notify('ok', '已复制管理员新凭据到剪贴板');
+                    } catch {
+                      notify('err', '复制失败，请手动选中复制');
+                    }
+                  }}
+                >
+                  <Copy size={12} />
+                  复制凭据
+                </button>
+                <button
+                  type="button"
+                  className="fl-btn-subtle rounded p-1 border-0 cursor-pointer"
+                  aria-label="关闭凭据条"
+                  onClick={() => setSelfResetCred(null)}
+                >
+                  <X size={14} />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* 本地引擎异常横幅（即使已有旧缓存状态也能一键重启恢复） */}
+          {isLocal && engineStatus.state === 'error' && appState && (
+            <div
+              className="mb-3 px-3.5 py-2.5 rounded-[6px] flex items-center justify-between gap-2 text-[12.5px]"
+              style={{ background: 'var(--fl-err-soft)', color: 'var(--fl-err)' }}
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <AlertCircle size={14} className="shrink-0" />
+                <span className="truncate">本地引擎已停止或异常：{engineStatus.error || '未知错误'}</span>
+              </span>
+              <button
+                type="button"
+                className="fl-btn fl-btn-sm fl-btn-primary shrink-0"
+                onClick={() => window.xxtDesktop.engine.restart()}
+              >
+                <RefreshCw size={12} />
+                重启本地引擎
+              </button>
+            </div>
+          )}
+
           {/* 断线重连轻提示条 */}
-          {sseStatus === 'reconnecting' && appState && (
+          {sseStatus === 'reconnecting' && appState && !(isLocal && engineStatus.state === 'error') && (
             <div
               className="mb-3 px-3.5 py-2 rounded-[6px] flex items-center justify-between gap-2 text-[12.5px]"
               style={{ background: 'var(--fl-warn-soft)', color: 'var(--fl-warn)' }}
@@ -387,9 +506,18 @@ export function App() {
               </div>
             </div>
           ) : (
-            <>
+            <div key={activeTab} className="fl-page-enter h-full min-h-0">
               {activeTab === 'dashboard' && (
                 <DashboardPage
+                  recent={appState ? recentRef.current.courses : []}
+                  mini={mini}
+                  onMini={async () => {
+                    try {
+                      setMini(await window.xxtDesktop.window.setMini(!mini));
+                    } catch {
+                      notify('err', '切换迷你窗失败');
+                    }
+                  }}
                   state={appState}
                   api={api}
                   profileKey={`${activeProfileId}:${actAs}`}
@@ -408,6 +536,7 @@ export function App() {
               )}
               {activeTab === 'exam' && (
                 <ExamPage
+                  key={`${activeProfileId}:${actAs}`}
                   isLocal={isLocal}
                   state={appState}
                   shellPrefs={shellPrefs}
@@ -426,6 +555,7 @@ export function App() {
                   state={appState}
                   activeProfile={activeProfile}
                   engineStatus={engineStatus}
+                  sseStatus={sseStatus}
                   shellPrefs={shellPrefs}
                   api={api}
                   onUpdateShellPrefs={handleUpdateShellPrefs}
@@ -440,13 +570,34 @@ export function App() {
               {activeTab === 'admin' && appState?.user?.role === 'admin' && (
                 <AdminPage
                   api={api}
+                  isLocal={isLocal}
+                  currentUserId={appState.user.id}
                   actAs={actAs}
                   onActAsUser={(uid, tab) => handleChangeActAs(uid, tab)}
                   onDeletedActAsUser={() => handleChangeActAs('')}
+                  onSelfPasswordReset={async (newPw) => {
+                    setSelfResetCred({
+                      profileName: activeProfile.name,
+                      userId: appState.user.id,
+                      password: newPw,
+                    });
+                    const relog = await window.xxtDesktop.auth.remoteLogin(
+                      activeProfileId,
+                      appState.user.id,
+                      newPw,
+                      Boolean(activeProfile.hasSavedPassword),
+                    );
+                    if (relog.ok) {
+                      await refreshProfiles().catch(() => {});
+                      notify('ok', '已重置管理员密码并自动使用新密码续登');
+                    } else {
+                      notify('info', '管理员密码已重置，请使用上方展示的新密码重新登录');
+                    }
+                  }}
                   onNotify={notify}
                 />
               )}
-            </>
+            </div>
           )}
         </main>
       </div>

@@ -210,6 +210,7 @@ export function LoginPage({ state, api, onNotify }: LoginPageProps) {
           </div>
 
           <div
+            data-theme="light"
             className="w-[228px] h-[228px] rounded-[10px] border flex items-center justify-center overflow-hidden bg-white"
             style={{ borderColor: 'var(--fl-border-strong)' }}
           >

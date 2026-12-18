@@ -39,6 +39,8 @@ contextBridge.exposeInMainWorld('xxtDesktop', {
   },
   window: {
     control: (action) => ipcRenderer.invoke('window:control', action),
+    setMini: (enabled, opacity) => ipcRenderer.invoke('window:setMini', enabled, opacity),
+    onMiniClosed: (cb) => subscribe('window:miniClosed', cb),
     isMaximized: () => ipcRenderer.invoke('window:isMaximized'),
     onMaximizedChange: (cb) => subscribe('window:maximized', cb),
     openExamCompanion: () => ipcRenderer.invoke('window:openExamCompanion'),
@@ -54,5 +56,8 @@ contextBridge.exposeInMainWorld('xxtDesktop', {
     savePng: (dataUrl, defaultName) => ipcRenderer.invoke('shell:savePng', dataUrl, defaultName),
     getMeta: () => ipcRenderer.invoke('shell:getMeta'),
     openExternal: (url) => ipcRenderer.invoke('shell:openExternal', url),
+    openLocalPath: (filePath, reveal) => ipcRenderer.invoke('shell:openLocalPath', filePath, reveal),
+    readLocalFileBase64: (filePath) => ipcRenderer.invoke('shell:readLocalFileBase64', filePath),
+    pickLocalFile: (opts) => ipcRenderer.invoke('shell:pickLocalFile', opts),
   },
 });

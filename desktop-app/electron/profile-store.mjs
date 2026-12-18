@@ -5,7 +5,26 @@ import { app, safeStorage } from 'electron';
 
 export const LOCAL_PROFILE_ID = 'local';
 
+const DEFAULT_APPEARANCE = {
+  density: 'standard',
+  accent: 'blue',
+  scale: 100,
+  reduceMotion: false,
+  glass: true,
+};
+
+function appearancePrefs(input, fallback = DEFAULT_APPEARANCE) {
+  return {
+    density: ['compact', 'standard', 'spacious'].includes(input.density) ? input.density : fallback.density,
+    accent: ['blue', 'indigo', 'teal'].includes(input.accent) ? input.accent : fallback.accent,
+    scale: [90, 100, 110, 125].includes(input.scale) ? input.scale : fallback.scale,
+    reduceMotion: typeof input.reduceMotion === 'boolean' ? input.reduceMotion : fallback.reduceMotion,
+    glass: typeof input.glass === 'boolean' ? input.glass : fallback.glass,
+  };
+}
+
 const DEFAULT_SHELL_PREFS = {
+  ...DEFAULT_APPEARANCE,
   theme: 'light', // 'light' | 'dark' | 'system'
   closeBehavior: 'tray', // 'tray' | 'quit'
   openAtLogin: false,
@@ -103,6 +122,7 @@ export class DesktopStore {
         remoteProfiles,
         remoteCookiesEnc: cookieMap,
         shellPrefs: {
+          ...appearancePrefs(sp),
           theme: ['light', 'dark', 'system'].includes(sp.theme) ? sp.theme : 'light',
           closeBehavior: sp.closeBehavior === 'quit' ? 'quit' : 'tray',
           openAtLogin: Boolean(sp.openAtLogin),
@@ -181,11 +201,14 @@ export class DesktopStore {
     return decryptSecret(raw.passwordEnc);
   }
 
-  setRemotePassword(id, username, plainPassword) {
+  setRemotePassword(id, username, plainPassword, options = {}) {
     const raw = this.getRemoteRaw(id);
     if (!raw) return;
     if (username) raw.username = String(username).trim();
     raw.passwordEnc = plainPassword ? encryptSecret(plainPassword) : '';
+    if (typeof options?.autoLogin === 'boolean') {
+      raw.autoLogin = options.autoLogin;
+    }
     this._save();
   }
 
@@ -214,7 +237,13 @@ export class DesktopStore {
     const username = String(input?.username || 'admin').trim().slice(0, 32) || 'admin';
     const autoLogin = input?.autoLogin !== false;
 
-    const existing = input?.id ? this.getRemoteRaw(input.id) : null;
+    let existing = input?.id ? this.getRemoteRaw(input.id) : null;
+    if (!existing) {
+      // 新建档案若与已有档案同地址且同账号，直接复用并更新而非堆出多条重复项
+      existing = this.data.remoteProfiles.find(
+        (p) => p.baseUrl === baseUrl && (p.username || 'admin') === username,
+      ) || null;
+    }
     if (existing) {
       const urlChanged = existing.baseUrl !== baseUrl || existing.username !== username;
       existing.name = name;
@@ -229,6 +258,11 @@ export class DesktopStore {
       if (urlChanged) {
         this.cookies.delete(existing.id);
         delete this.data.remoteCookiesEnc[existing.id];
+        delete this.data.actAsByProfile[existing.id];
+        // 目标服务器或用户名变更时必须清除旧密码，防止把原服务器密码自动静默发送到新服务器或新账号
+        if (!(typeof input.password === 'string' && input.password.length > 0)) {
+          existing.passwordEnc = '';
+        }
       }
       this._save();
       return this.listProfiles().profiles.find((p) => p.id === existing.id);
@@ -302,6 +336,7 @@ export class DesktopStore {
   setShellPrefs(patch) {
     const cur = this.data.shellPrefs;
     if (patch && typeof patch === 'object') {
+      Object.assign(cur, appearancePrefs(patch, cur));
       if (['light', 'dark', 'system'].includes(patch.theme)) cur.theme = patch.theme;
       if (patch.closeBehavior === 'tray' || patch.closeBehavior === 'quit') cur.closeBehavior = patch.closeBehavior;
       if (typeof patch.openAtLogin === 'boolean') cur.openAtLogin = patch.openAtLogin;

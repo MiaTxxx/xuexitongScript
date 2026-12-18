@@ -92,19 +92,25 @@ function buildVisionUserContent(questions, questionImages, hasEncryptedFont, cou
 }
 
 export const EXAM_TIER_PRIORITY = {
-    error: 0,
-    arbitrated: 1,
-    majority: 2,
-    subjective: 3,
-    skipped_draft: 4,
-    unanimous: 5,
+    upload_manual: 0,
+    upload_pending: 1,
+    error: 2,
+    arbitrated: 3,
+    majority: 4,
+    subjective: 5,
+    upload_done: 6,
+    skipped_draft: 7,
+    unanimous: 8,
 };
 
 export const EXAM_TIER_LABELS = {
+    upload_manual: '附件需人工',
+    upload_pending: '附件待确认',
     error: '异常未填',
     arbitrated: '平票仲裁',
     majority: '2:1 多数决',
     subjective: '主观题',
+    upload_done: '附件已上传',
     skipped_draft: '已有草稿跳过',
     unanimous: '3:0 全一致',
 };
@@ -125,6 +131,10 @@ export function sortExamReviewItems(items) {
 export function buildExamReviewReport(items, meta = {}) {
     const counts = {
         total: 0,
+        upload_manual: 0,
+        upload_pending: 0,
+        upload_done: 0,
+        uploadUnfinished: 0,
         error: 0,
         arbitrated: 0,
         majority: 0,
@@ -137,7 +147,10 @@ export function buildExamReviewReport(items, meta = {}) {
         const tier = Object.prototype.hasOwnProperty.call(EXAM_TIER_PRIORITY, raw?.tier) ? raw.tier : 'unanimous';
         counts.total++;
         counts[tier]++;
-        if (tier === 'error' || tier === 'arbitrated' || tier === 'majority' || tier === 'subjective') {
+        if (tier === 'upload_manual' || tier === 'upload_pending') {
+            counts.uploadUnfinished++;
+        }
+        if (tier === 'upload_manual' || tier === 'upload_pending' || tier === 'error' || tier === 'arbitrated' || tier === 'majority' || tier === 'subjective') {
             counts.needAttention++;
         }
         const candidates = Array.isArray(raw?.candidates)
@@ -150,6 +163,37 @@ export function buildExamReviewReport(items, meta = {}) {
                 }))
                 .filter((c) => c.answer)
             : [];
+        const attachment = raw?.attachment && typeof raw.attachment === 'object'
+            ? {
+                status: String(raw.attachment.status || 'pending'),
+                format: String(raw.attachment.format || ''),
+                fileName: String(raw.attachment.fileName || ''),
+                filePath: String(raw.attachment.filePath || ''),
+                auxDxfPath: String(raw.attachment.auxDxfPath || ''),
+                sizeBytes: Number(raw.attachment.sizeBytes || 0),
+                previewDataUrl: String(raw.attachment.previewDataUrl || ''),
+                previewText: String(raw.attachment.previewText || '').slice(0, 1200),
+                summary: String(raw.attachment.summary || '').slice(0, 300),
+                complexity: String(raw.attachment.complexity || ''),
+                needsManual: Boolean(raw.attachment.needsManual),
+                manualReason: String(raw.attachment.manualReason || '').slice(0, 260),
+                selfCheckNote: String(raw.attachment.selfCheckNote || '').slice(0, 260),
+                odaConverted: Boolean(raw.attachment.odaConverted),
+                model: String(raw.attachment.model || ''),
+                notes: Array.isArray(raw.attachment.notes) ? raw.attachment.notes.map((n) => String(n)).slice(0, 6) : [],
+                materials: Array.isArray(raw.attachment.materials)
+                    ? raw.attachment.materials.slice(0, 5).map((m) => ({
+                        name: String(m?.name || ''),
+                        summary: String(m?.summary || ''),
+                        supported: Boolean(m?.supported),
+                    }))
+                    : [],
+                userInstruction: String(raw.attachment.userInstruction || '').slice(0, 300),
+                uploadedAt: String(raw.attachment.uploadedAt || ''),
+                companionText: String(raw.attachment.companionText || '').slice(0, 600),
+                canAutoUpload: raw.attachment.canAutoUpload !== false,
+            }
+            : undefined;
         return {
             signature: String(raw?.signature || `item_${idx}`),
             seq: Number(raw?.seq ?? idx + 1),
@@ -165,7 +209,12 @@ export function buildExamReviewReport(items, meta = {}) {
             voteSummary: String(raw?.voteSummary || EXAM_TIER_LABELS[tier] || '').trim(),
             analysis: String(raw?.analysis || '').replace(/\s+/g, ' ').trim().slice(0, 260),
             error: String(raw?.error || '').replace(/\s+/g, ' ').trim().slice(0, 200),
+            reviewChain: String(raw?.reviewChain || '').replace(/\s+/g, ' ').trim().slice(0, 220),
+            escalated: Boolean(raw?.escalated),
+            overturned: Boolean(raw?.overturned),
+            stillDisputed: Boolean(raw?.stillDisputed),
             candidates,
+            ...(attachment ? { attachment } : {}),
         };
     });
     const sorted = sortExamReviewItems(normalized);
@@ -191,18 +240,22 @@ export function formatExamReviewCliTable(report) {
         unanimous: 0,
     };
     const tagMap = {
+        upload_manual: '[附件人工]',
+        upload_pending: '[附件待传]',
         error: '[异常未填]',
         arbitrated: '[平票仲裁]',
         majority: '[2:1多数 ]',
         subjective: '[主观题  ]',
+        upload_done: '[附件已传]',
         skipped_draft: '[草稿跳过]',
         unanimous: '[3:0一致 ]',
     };
     const hr = '------------------------------------------------------------------------------';
+    const uploadSum = (c.upload_manual || 0) + (c.upload_pending || 0) + (c.upload_done || 0);
     const lines = [
         '',
         `=== 考试核对汇总表（按风险置顶 | 共 ${c.total} 题）===`,
-        `  汇总: 异常未填 ${c.error} | 平票仲裁 ${c.arbitrated} | 2:1多数决 ${c.majority} | 主观题 ${c.subjective} | 草稿跳过 ${c.skipped_draft} | 3:0全一致 ${c.unanimous}`,
+        `  汇总: ${uploadSum > 0 ? `附件题 ${uploadSum}(待处理 ${c.uploadUnfinished || 0}) | ` : ''}异常未填 ${c.error} | 平票仲裁 ${c.arbitrated} | 2:1多数决 ${c.majority} | 主观题 ${c.subjective} | 草稿跳过 ${c.skipped_draft} | 3:0全一致 ${c.unanimous}`,
         hr,
     ];
     for (const item of report.items) {
@@ -215,6 +268,9 @@ export function formatExamReviewCliTable(report) {
         lines.push(`  ${tag} 第${String(item.questionNo).padStart(2, ' ')}题 [${item.type || '未知'}] 答案: ${ansText}${votePart} | ${qSnippet}`);
         if (item.error) {
             lines.push(`             异常原因: ${item.error}`);
+        }
+        if (item.reviewChain) {
+            lines.push(`             复核链路: ${item.reviewChain}`);
         }
         if (item.analysis && (item.tier !== 'unanimous' || report.items.length <= 20)) {
             lines.push(`             判定依据: ${item.analysis}`);
@@ -326,9 +382,10 @@ function dsAddUsage(acc, usage) {
 }
 
 function dsNormalizeRawAnswers(rawAnswers, questions, keepAnalysis = false) {
+    const qById = new Map((Array.isArray(questions) ? questions : []).map((qItem) => [Number(qItem?.id), qItem]));
     return rawAnswers.map((item) => {
         const id = Number(item?.id);
-        const q = questions[id - 1];
+        const q = qById.get(id) || questions[id - 1];
         const analysis = keepAnalysis && typeof item?.analysis === 'string' ? item.analysis.trim().slice(0, 200) : '';
         if (q && BLANK_QUIZ_TYPES.has(q.type)) {
             let blanks = [];
@@ -468,14 +525,16 @@ async function dsTranscribeQuestionsFromImages(questions, questionImages, apiUrl
         const nextQ = { ...orig, question: cleanQ };
         if (OBJECTIVE_QUIZ_TYPES.has(orig.type)) {
             const rawOpts = Array.isArray(ocrItem?.options) ? ocrItem.options : [];
+            const origOpts = Array.isArray(orig.options) ? orig.options : [];
             if (rawOpts.length >= 2) {
                 const parsedOpts = [];
                 for (let k = 0; k < rawOpts.length; k++) {
                     const entry = rawOpts[k];
                     if (typeof entry === 'string') {
-                        const m = entry.trim().match(/^([A-H])[.、．:\s：]*(.*)$/i);
-                        const letter = m ? m[1].toUpperCase() : (orig.options?.[k]?.letter || String.fromCharCode(65 + k));
-                        const text = (m ? m[2] : entry).trim() || orig.options?.[k]?.text || letter;
+                        const trimmed = entry.trim();
+                        const m = trimmed.match(/^([A-H])(?:[.、．:\s：]+|$)(.*)$/i);
+                        const letter = m ? m[1].toUpperCase() : (origOpts[k]?.letter || String.fromCharCode(65 + k));
+                        const text = (m ? m[2] : trimmed).trim() || origOpts[k]?.text || letter;
                         parsedOpts.push({ letter, text });
                     } else if (entry && typeof entry === 'object' && entry.letter) {
                         parsedOpts.push({
@@ -484,14 +543,23 @@ async function dsTranscribeQuestionsFromImages(questions, questionImages, apiUrl
                         });
                     }
                 }
-                if (parsedOpts.length === orig.options.length) {
+                const uniqueLetters = new Set(parsedOpts.map((o) => o.letter));
+                const origLetters = new Set(origOpts.map((o) => String(o.letter || '').trim().toUpperCase()));
+                const lettersMatch = parsedOpts.length === origOpts.length
+                    && uniqueLetters.size === parsedOpts.length
+                    && (origLetters.size === 0 || [...uniqueLetters].every((l) => origLetters.has(l)));
+                if (lettersMatch) {
                     nextQ.options = parsedOpts;
+                } else if (orig.type !== '判断题' && origOpts.length >= 2) {
+                    return { unsupportedVision: false, usage: data?.usage || null, questions: null };
                 }
-            } else if (orig.type === '判断题' && (!Array.isArray(orig.options) || orig.options.length !== 2)) {
+            } else if (orig.type === '判断题' && origOpts.length !== 2) {
                 nextQ.options = [
                     { letter: 'A', text: '对' },
                     { letter: 'B', text: '错' },
                 ];
+            } else if (orig.type !== '判断题' && origOpts.length >= 2) {
+                return { unsupportedVision: false, usage: data?.usage || null, questions: null };
             }
         }
         merged.push(nextQ);
@@ -506,41 +574,60 @@ async function dsCallQuizOnce({
     fetchImpl,
     messages,
     useThinking,
+    sendEffortOnly = false,
     effort,
     temperature,
     maxTokens = 8000,
     timeoutMs = 90000,
 }) {
     let thinkNow = Boolean(useThinking);
-    for (let attempt = 0; attempt < 2; attempt++) {
+    let effortOnlyNow = !thinkNow && Boolean(sendEffortOnly && effort);
+    let jsonFormatNow = true;
+    for (let attempt = 0; attempt < 3; attempt++) {
         const extra = thinkNow
             ? { thinking: { type: 'enabled' }, reasoning_effort: effort, max_tokens: maxTokens }
-            : { max_tokens: maxTokens };
+            : (effortOnlyNow ? { reasoning_effort: effort, max_tokens: maxTokens } : { max_tokens: maxTokens });
         const body = {
             model,
             stream: false,
-            response_format: { type: 'json_object' },
             ...extra,
             messages,
         };
+        if (jsonFormatNow) {
+            body.response_format = { type: 'json_object' };
+        }
         if (typeof temperature === 'number') body.temperature = temperature;
-        const response = await fetchImpl(apiUrl, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${apiKey}`,
-            },
-            body: JSON.stringify(body),
-            signal: AbortSignal.timeout(timeoutMs),
-        });
+        let response;
+        try {
+            response = await fetchImpl(apiUrl, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${apiKey}`,
+                },
+                body: JSON.stringify(body),
+                signal: AbortSignal.timeout(timeoutMs),
+            });
+        } catch (netErr) {
+            if (attempt < 2) {
+                await new Promise((r) => setTimeout(r, 1200));
+                continue;
+            }
+            throw netErr;
+        }
         const data = await response.json().catch(() => null);
         if (!response.ok) {
             const detail = String(data?.error?.message || data?.error || data?.message || '');
-            if (response.status === 400 && thinkNow && /thinking|reasoning_effort|unknown|invalid|unsupported/i.test(detail)) {
-                thinkNow = false;
+            if (response.status === 400 && jsonFormatNow && /response_format|json_object|structured|unsupported|invalid/i.test(detail)) {
+                jsonFormatNow = false;
                 continue;
             }
-            if ((response.status === 429 || response.status >= 500) && attempt === 0) {
+            if (response.status === 400 && (thinkNow || effortOnlyNow) && /thinking|reasoning_effort|unknown|invalid|unsupported/i.test(detail)) {
+                thinkNow = false;
+                effortOnlyNow = false;
+                continue;
+            }
+            if ((response.status === 429 || response.status >= 500) && attempt < 2) {
                 await new Promise((r) => setTimeout(r, 1200));
                 continue;
             }
@@ -548,15 +635,16 @@ async function dsCallQuizOnce({
         }
         const choice = data?.choices?.[0];
         if (choice?.finish_reason !== 'stop') {
-            if (thinkNow && attempt === 0) {
+            if ((thinkNow || effortOnlyNow) && attempt < 2) {
                 thinkNow = false;
+                effortOnlyNow = false;
                 continue;
             }
             throw new Error(`finish_reason=${choice?.finish_reason ?? '缺失'}`);
         }
         const parsed = extractJsonContent(choice?.message?.content);
         if (!parsed || !Array.isArray(parsed.answers)) {
-            if (attempt === 0) continue;
+            if (attempt < 2) continue;
             throw new Error('JSON 解析失败');
         }
         return { parsed, model: data?.model || model, usage: data?.usage || null };
@@ -581,6 +669,7 @@ async function dsRunHighAccuracyConsensus({
     const totalUsage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
     let effectiveQuestions = questions;
     let usedVisionAny = false;
+    let ocrSucceeded = false;
     let useVisionForVoting = hasVisionImages;
     const questionImages = options.questionImages || null;
 
@@ -598,6 +687,7 @@ async function dsRunHighAccuracyConsensus({
                 useVisionForVoting = false;
             } else if (ocrRes.questions) {
                 effectiveQuestions = ocrRes.questions;
+                ocrSucceeded = true;
                 usedVisionAny = true;
                 useVisionForVoting = anyRealDiagram;
                 const sec = ((Date.now() - tOcr) / 1000).toFixed(1);
@@ -621,7 +711,7 @@ async function dsRunHighAccuracyConsensus({
         if (useVisionForVoting && questionImages) {
             return [
                 { role: 'system', content: HIGH_ACCURACY_QUIZ_SYSTEM_PROMPT },
-                { role: 'user', content: buildVisionUserContent(effectiveQuestions, questionImages, false, courseContext) },
+                { role: 'user', content: buildVisionUserContent(effectiveQuestions, questionImages, hasEncryptedFont && !ocrSucceeded, courseContext) },
             ];
         }
         return [
@@ -633,22 +723,39 @@ async function dsRunHighAccuracyConsensus({
         ];
     };
 
-    const voteMessages = buildVoteMessages();
     const temps = [0.15, 0.35, 0.55];
-    const settled = await Promise.allSettled(
-        temps.map((temp) => dsCallQuizOnce({
-            apiUrl,
-            apiKey,
-            model,
-            fetchImpl,
-            messages: voteMessages,
-            useThinking,
-            effort: 'medium',
-            temperature: temp,
-            maxTokens: 7000,
-            timeoutMs: 90000,
-        })),
-    );
+    const runVoteRound = async () => {
+        const voteMessages = buildVoteMessages();
+        return Promise.allSettled(
+            temps.map((temp) => dsCallQuizOnce({
+                apiUrl,
+                apiKey,
+                model,
+                fetchImpl,
+                messages: voteMessages,
+                useThinking,
+                effort: 'medium',
+                temperature: temp,
+                maxTokens: 7000,
+                timeoutMs: 90000,
+            })),
+        );
+    };
+
+    let settled = await runVoteRound();
+    if (
+        useVisionForVoting
+        && settled.every((s) => s.status === 'rejected')
+        && settled.some((s) => {
+            const msg = String(s.reason?.message || s.reason || '');
+            return /HTTP 400/i.test(msg) && /image|vision|multimodal|media|content.*array|unsupported.*type/i.test(msg);
+        })
+    ) {
+        onLog('warn', `模型 ${model} 不支持图文输入，自动降级为纯文本 3 路自洽多数投票`);
+        useVisionForVoting = false;
+        usedVisionAny = false;
+        settled = await runVoteRound();
+    }
 
     const validVotes = [];
     let resolvedModel = model;
@@ -960,6 +1067,7 @@ async function dsRunHighAccuracyConsensus({
     return {
         answers: finalAnswers,
         questionMeta,
+        effectiveQuestions,
         consensusSummary: {
             total: effectiveQuestions.length,
             validVotes: validVotes.length,
@@ -971,6 +1079,434 @@ async function dsRunHighAccuracyConsensus({
         model: resolvedModel,
         usage: totalUsage,
         usedVision: usedVisionAny,
+    };
+}
+
+function dsAnswerIdentityKey(ans, qType) {
+    if (!ans || !qType) return '';
+    if (OBJECTIVE_QUIZ_TYPES.has(qType)) {
+        const letters = Array.isArray(ans.letters)
+            ? ans.letters.map((l) => String(l || '').trim().toUpperCase()).filter(Boolean).sort()
+            : [];
+        return letters.length ? letters.join('') : '';
+    }
+    if (BLANK_QUIZ_TYPES.has(qType)) {
+        const blanks = Array.isArray(ans.blanks) ? ans.blanks.map((b) => String(b ?? '').trim()) : [];
+        return blanks.length ? blanks.map((b) => b.toLowerCase()).join('|||') : '';
+    }
+    const text = String(ans.text || '').replace(/\s+/g, ' ').trim();
+    return text ? text.slice(0, 120) : '';
+}
+
+function dsValidateSingleEscalationItem(rawItem, q) {
+    if (!rawItem || !q) return null;
+    const norm = dsNormalizeRawAnswers([rawItem], [q], true)[0];
+    if (!norm) return null;
+    const analysis = typeof norm.analysis === 'string' ? norm.analysis.trim().slice(0, 260) : '';
+    if (OBJECTIVE_QUIZ_TYPES.has(q.type)) {
+        const letters = Array.isArray(norm.letters)
+            ? norm.letters.map((l) => String(l || '').trim().toUpperCase()).filter(Boolean)
+            : [];
+        if (!letters.length || new Set(letters).size !== letters.length) return null;
+        if (!MULTI_QUIZ_TYPES.has(q.type) && letters.length !== 1) return null;
+        const validSet = new Set((q.options || []).map((o) => String(o.letter || '').trim().toUpperCase()));
+        if (validSet.size > 0 && letters.some((l) => !validSet.has(l))) return null;
+        return { id: q.id, letters: letters.slice().sort(), analysis };
+    }
+    if (BLANK_QUIZ_TYPES.has(q.type)) {
+        const blanks = Array.isArray(norm.blanks)
+            ? norm.blanks.map((b) => String(b ?? '').trim()).filter(Boolean)
+            : [];
+        if (!blanks.length || blanks.length !== Number(q.blankCount || 0)) return null;
+        return { id: q.id, blanks, analysis };
+    }
+    const text = String(norm.text || '').trim();
+    if (!text) return null;
+    return { id: q.id, text, analysis };
+}
+
+async function dsRunDoubtReviewerModel({
+    reviewerModel,
+    doubtQuestions,
+    apiUrl,
+    apiKey,
+    deepseekConfig,
+    questionImages,
+    hasEncryptedFont,
+    courseContext,
+    fetchImpl,
+    onLog,
+}) {
+    const useThinking = deepseekConfig?.enableThinking !== false && /flash|reasoner|r1|thinking/i.test(reviewerModel);
+    const hasImgsForSubset = Boolean(questionImages && doubtQuestions.some((q) => {
+        const raw = questionImages instanceof Map ? questionImages.get(q.id) : questionImages[q.id];
+        return Array.isArray(raw) ? raw.length > 0 : Boolean(raw);
+    }));
+    let useVisionNow = hasImgsForSubset;
+    const buildMsgs = (withVision) => {
+        if (withVision && questionImages) {
+            return [
+                { role: 'system', content: HIGH_ACCURACY_QUIZ_SYSTEM_PROMPT },
+                { role: 'user', content: buildVisionUserContent(doubtQuestions, questionImages, hasEncryptedFont, courseContext) },
+            ];
+        }
+        return [
+            { role: 'system', content: HIGH_ACCURACY_QUIZ_SYSTEM_PROMPT },
+            {
+                role: 'user',
+                content: (courseContext ? `${courseContext}\n` : '') +
+                    `以下 ${doubtQuestions.length} 道存疑题需要独立复核确认，请逐题分析并严格输出 JSON：\n${JSON.stringify(doubtQuestions)}`,
+            },
+        ];
+    };
+
+    const maxTries = useVisionNow ? 2 : 1;
+    const sendEffortOnly = !useThinking && deepseekConfig?.enableThinking !== false && /minimax/i.test(reviewerModel);
+    let lastErr = null;
+    for (let t = 0; t < maxTries; t++) {
+        try {
+            const res = await dsCallQuizOnce({
+                apiUrl,
+                apiKey,
+                model: reviewerModel,
+                fetchImpl,
+                messages: buildMsgs(useVisionNow),
+                useThinking,
+                sendEffortOnly,
+                effort: 'medium',
+                temperature: 0.15,
+                maxTokens: 7000,
+                timeoutMs: 120000,
+            });
+            const rawAnswers = Array.isArray(res.parsed?.answers) ? res.parsed.answers : [];
+            const byId = new Map();
+            for (let qi = 0; qi < doubtQuestions.length; qi++) {
+                const q = doubtQuestions[qi];
+                let rawItem = rawAnswers.find((a) => Number(a?.id) === q.id);
+                if (!rawItem && rawAnswers.length === doubtQuestions.length) {
+                    rawItem = rawAnswers[qi];
+                }
+                const valid = dsValidateSingleEscalationItem(rawItem, q);
+                if (valid) byId.set(q.id, valid);
+            }
+            return {
+                model: res.model || reviewerModel,
+                usage: res.usage || null,
+                usedVision: useVisionNow,
+                answersById: byId,
+            };
+        } catch (err) {
+            lastErr = err;
+            const msg = String(err?.message || err || '');
+            if (useVisionNow && /HTTP 400/i.test(msg) && /image|vision|multimodal|media|content.*array|unsupported.*type/i.test(msg)) {
+                onLog('warn', `复核模型 ${reviewerModel} 不支持图文输入，自动降级为纯文本复核`);
+                useVisionNow = false;
+                continue;
+            }
+            throw err;
+        }
+    }
+    throw lastErr || new Error(`复核模型 ${reviewerModel} 未返回结果`);
+}
+
+async function dsEscalateExamDoubtBatch({
+    questions,
+    primaryResult,
+    escalationModels,
+    includeSubjective,
+    primaryModel,
+    deepseekConfig,
+    apiUrl,
+    apiKey,
+    questionImages,
+    hasEncryptedFont,
+    courseContext,
+    fetchImpl,
+    onLog,
+}) {
+    const effectiveList = Array.isArray(primaryResult?.effectiveQuestions) && primaryResult.effectiveQuestions.length === questions.length
+        ? primaryResult.effectiveQuestions
+        : questions;
+    const answers = Array.isArray(primaryResult?.answers) ? primaryResult.answers.map((a) => (a ? { ...a } : null)) : [];
+    const questionMeta = Array.isArray(primaryResult?.questionMeta) ? primaryResult.questionMeta.map((m) => (m ? { ...m } : null)) : [];
+    const totalUsage = {
+        prompt_tokens: Number(primaryResult?.usage?.prompt_tokens || 0),
+        completion_tokens: Number(primaryResult?.usage?.completion_tokens || 0),
+        total_tokens: Number(primaryResult?.usage?.total_tokens || 0),
+    };
+    const stageUsages = [];
+    if (primaryResult?.usage || primaryResult?.model) {
+        stageUsages.push({
+            stage: 'primary',
+            model: primaryResult?.model || primaryModel,
+            questionCount: questions.length,
+            usedVision: Boolean(primaryResult?.usedVision),
+            usage: primaryResult?.usage || null,
+        });
+    }
+
+    const doubtQuestions = [];
+    const doubtPrimaryInfo = new Map();
+    for (let i = 0; i < questions.length; i++) {
+        const q = effectiveList[i] || questions[i];
+        const meta = questionMeta[i] || {};
+        const primaryAns = answers.find((a) => Number(a?.id) === q.id) || null;
+        const isSubj = meta.tier === 'subjective' || SUBJECTIVE_QUIZ_TYPES.has(q.type);
+        const isDoubt = meta.tier === 'error'
+            || meta.tier === 'arbitrated'
+            || meta.tier === 'majority'
+            || (includeSubjective && isSubj);
+        if (!isDoubt) continue;
+        doubtQuestions.push(q);
+        doubtPrimaryInfo.set(q.id, {
+            origIndex: i,
+            origQuestion: questions[i],
+            effectiveQuestion: q,
+            primaryAns,
+            primaryMeta: meta,
+        });
+    }
+
+    if (!doubtQuestions.length) {
+        onLog('info', `初选（${primaryResult?.model || primaryModel}）全一致：${questions.length} 题无需额外调用 ${escalationModels.join(' → ')}`);
+        return {
+            answers: answers.filter(Boolean),
+            questionMeta,
+            model: primaryResult?.model || primaryModel,
+            usage: totalUsage,
+            usedVision: Boolean(primaryResult?.usedVision),
+            stageUsages,
+            doubtSummary: { total: questions.length, doubtCount: 0, overturnedCount: 0, rescuedCount: 0, unresolvedCount: 0 },
+        };
+    }
+
+    onLog(
+        'info',
+        `初选完成（${questions.length - doubtQuestions.length} 题 3:0 一致跳过），${doubtQuestions.length} 道存疑题依次进入复核：${escalationModels.join(' → ')}`,
+    );
+
+    const reviewerResults = [];
+    for (const rModel of escalationModels) {
+        try {
+            const rRes = await dsRunDoubtReviewerModel({
+                reviewerModel: rModel,
+                doubtQuestions,
+                apiUrl,
+                apiKey,
+                deepseekConfig,
+                questionImages,
+                hasEncryptedFont,
+                courseContext,
+                fetchImpl,
+                onLog,
+            });
+            dsAddUsage(totalUsage, rRes.usage);
+            stageUsages.push({
+                stage: 'escalation',
+                model: rRes.model || rModel,
+                questionCount: doubtQuestions.length,
+                usedVision: Boolean(rRes.usedVision),
+                usage: rRes.usage || null,
+            });
+            reviewerResults.push({ requestedModel: rModel, ...rRes });
+            onLog('info', `存疑复核 [${rModel}] 完成：返回 ${rRes.answersById.size}/${doubtQuestions.length} 题有效意见`);
+        } catch (err) {
+            onLog('warn', `存疑复核 [${rModel}] 调用失败（${err?.message || err}），继续保留已获复核结果`);
+            reviewerResults.push({ requestedModel: rModel, model: rModel, usage: null, usedVision: false, answersById: new Map(), error: String(err?.message || err) });
+        }
+    }
+
+    let overturnedCount = 0;
+    let rescuedCount = 0;
+    let unresolvedCount = 0;
+
+    for (const q of doubtQuestions) {
+        const info = doubtPrimaryInfo.get(q.id);
+        const idx = info.origIndex;
+        const primaryMeta = info.primaryMeta || {};
+        const primaryAns = info.primaryAns;
+        const primaryValid = primaryMeta.tier !== 'error' && primaryAns
+            ? dsValidateSingleEscalationItem({ ...primaryAns, analysis: primaryMeta.analysis || '' }, info.effectiveQuestion)
+            : null;
+        const primaryBrief = primaryValid ? formatAnswerBrief(primaryValid, 40) : '异常';
+        const chainParts = [`${primaryModel}(${primaryBrief})`];
+
+        const modelOpinions = [];
+        if (primaryValid) {
+            modelOpinions.push({
+                source: primaryModel,
+                ans: primaryValid,
+                key: dsAnswerIdentityKey(primaryValid, info.effectiveQuestion.type),
+                analysis: primaryMeta.analysis || '',
+            });
+        }
+        for (const rRes of reviewerResults) {
+            const picked = rRes.answersById.get(q.id) || null;
+            chainParts.push(`${rRes.requestedModel}(${picked ? formatAnswerBrief(picked, 40) : '未返回'})`);
+            if (picked) {
+                modelOpinions.push({
+                    source: rRes.requestedModel,
+                    ans: picked,
+                    key: dsAnswerIdentityKey(picked, info.effectiveQuestion.type),
+                    analysis: picked.analysis || '',
+                });
+            }
+        }
+        const reviewChain = chainParts.join(' → ');
+
+        const existingSlotIdx = answers.findIndex((a) => Number(a?.id) === q.id);
+        const upsertAnswer = (pickedAns) => {
+            const cleanSlot = { id: q.id };
+            if (pickedAns.letters) cleanSlot.letters = pickedAns.letters;
+            if (pickedAns.blanks) cleanSlot.blanks = pickedAns.blanks;
+            if (pickedAns.text) cleanSlot.text = pickedAns.text;
+            if (existingSlotIdx >= 0) answers[existingSlotIdx] = cleanSlot;
+            else answers.push(cleanSlot);
+        };
+
+        if (modelOpinions.length === 0) {
+            unresolvedCount++;
+            questionMeta[idx] = {
+                ...primaryMeta,
+                id: q.id,
+                tier: 'error',
+                reviewChain,
+                escalated: true,
+                stillDisputed: true,
+                voteSummary: `初选及 ${escalationModels.join('/')} 均失败`,
+            };
+            continue;
+        }
+
+        if (SUBJECTIVE_QUIZ_TYPES.has(info.effectiveQuestion.type)) {
+            const candMap = new Map();
+            for (const op of modelOpinions) {
+                const brief = formatAnswerBrief(op.ans, 100);
+                const prev = candMap.get(op.key) || { answer: brief, votes: 0, analyses: [], text: op.ans.text };
+                prev.votes++;
+                prev.analyses.push(`[${op.source}] ${op.analysis || brief}`);
+                candMap.set(op.key, prev);
+            }
+            const revOps = reviewerResults.map((r) => r.answersById.get(q.id)).filter(Boolean);
+            const chosen = revOps[revOps.length - 1] || modelOpinions[modelOpinions.length - 1].ans;
+            upsertAnswer(chosen);
+            const subjSources = modelOpinions.map((o) => o.source);
+            questionMeta[idx] = {
+                ...primaryMeta,
+                id: q.id,
+                tier: 'subjective',
+                analysis: chosen.analysis || primaryMeta.analysis || '',
+                voteSummary: revOps.length > 0
+                    ? `主观题（${subjSources.join(' + ')} 复核定稿）`
+                    : (primaryMeta.voteSummary || '主观题'),
+                candidates: Array.from(candMap.values()).map((c) => ({ answer: c.answer, votes: c.votes, analysis: c.analyses[0] || '' })),
+                reviewChain,
+                escalated: true,
+                overturned: Boolean(primaryValid && dsAnswerIdentityKey(chosen, info.effectiveQuestion.type) !== dsAnswerIdentityKey(primaryValid, info.effectiveQuestion.type)),
+            };
+            continue;
+        }
+
+        // 客观题 & 填空题：按模型投票汇总（每模型 1 票；同票优先后者高阶复核模型）
+        const buckets = new Map();
+        for (let mIdx = 0; mIdx < modelOpinions.length; mIdx++) {
+            const op = modelOpinions[mIdx];
+            const prev = buckets.get(op.key) || {
+                key: op.key,
+                ans: op.ans,
+                count: 0,
+                sources: [],
+                analyses: [],
+                lastIdx: -1,
+            };
+            prev.count++;
+            prev.lastIdx = mIdx;
+            prev.sources.push(op.source);
+            if (op.analysis) prev.analyses.push(`[${op.source}] ${op.analysis}`);
+            buckets.set(op.key, prev);
+        }
+        const ranked = Array.from(buckets.values()).sort((a, b) => (b.count - a.count) || (b.lastIdx - a.lastIdx));
+        const winner = ranked[0];
+        const isThreeWayTie = ranked.length >= 2 && ranked[0].count === 1 && modelOpinions.length >= 2;
+        const allAgree = ranked.length === 1 && modelOpinions.length >= 2;
+        const majorityWin = winner.count >= 2 && (!ranked[1] || winner.count > ranked[1].count);
+
+        const primaryKey = primaryValid ? dsAnswerIdentityKey(primaryValid, info.effectiveQuestion.type) : '';
+        const isOverturned = Boolean(primaryValid && winner.key !== primaryKey);
+        const isRescued = Boolean(!primaryValid && winner.ans);
+        if (isRescued) rescuedCount++;
+        else if (isOverturned) overturnedCount++;
+
+        upsertAnswer(winner.ans);
+        const mergedCandidates = ranked.map((r) => ({
+            answer: formatAnswerBrief(r.ans, 80),
+            votes: r.count,
+            analysis: r.analyses[0] || `来自 ${r.sources.join('、')}`,
+        }));
+
+        let nextTier = 'majority';
+        let voteSummary = '';
+        if (allAgree && modelOpinions.length >= 3) {
+            nextTier = 'unanimous';
+            voteSummary = `3模型复核一致 (${winner.sources.length}:0)`;
+        } else if (isRescued && winner.count >= 2) {
+            nextTier = 'majority';
+            voteSummary = `${winner.sources.join(' + ')} 救回一致`;
+        } else if (isRescued) {
+            nextTier = 'majority';
+            voteSummary = `${winner.sources[0]} 单模救回（建议核对）`;
+        } else if (majorityWin) {
+            nextTier = 'majority';
+            voteSummary = isOverturned
+                ? `${winner.sources.join(' + ')} 复核改判 (${winner.count}:${modelOpinions.length - winner.count})`
+                : `${winner.sources.join(' + ')} 复核确认 (${winner.count}:${modelOpinions.length - winner.count})`;
+        } else if (isThreeWayTie) {
+            nextTier = 'arbitrated';
+            voteSummary = `${ranked.map((r) => r.count).join(':')} 跨模型分歧（取 ${winner.sources[0]}）`;
+        }
+
+        questionMeta[idx] = {
+            ...primaryMeta,
+            id: q.id,
+            tier: nextTier,
+            analysis: winner.analyses[0] || primaryMeta.analysis || '',
+            voteSummary,
+            candidates: mergedCandidates,
+            reviewChain,
+            escalated: true,
+            overturned: isOverturned,
+            stillDisputed: isThreeWayTie,
+        };
+    }
+
+    const validModelsUsed = [primaryResult?.model || primaryModel];
+    for (const r of reviewerResults) {
+        if (r.answersById.size > 0 && !validModelsUsed.includes(r.model || r.requestedModel)) {
+            validModelsUsed.push(r.model || r.requestedModel);
+        }
+    }
+    onLog(
+        'success',
+        `存疑复核汇总：共 ${doubtQuestions.length} 题进入接力` +
+        (overturnedCount ? `，改判 ${overturnedCount} 题` : '') +
+        (rescuedCount ? `，救回 ${rescuedCount} 题` : '') +
+        (unresolvedCount ? `，仍异常 ${unresolvedCount} 题` : ''),
+    );
+
+    return {
+        answers: answers.filter(Boolean),
+        questionMeta,
+        model: validModelsUsed.join(' + '),
+        usage: totalUsage,
+        usedVision: Boolean(primaryResult?.usedVision || reviewerResults.some((r) => r.usedVision)),
+        stageUsages,
+        doubtSummary: {
+            total: questions.length,
+            doubtCount: doubtQuestions.length,
+            overturnedCount,
+            rescuedCount,
+            unresolvedCount,
+        },
     };
 }
 
@@ -1004,153 +1540,219 @@ export async function requestDeepSeekAnswers(questions, deepseekConfig, options 
     const accuracyMode = isExamMode
         ? 'high'
         : (deepseekConfig?.quizAccuracyMode === 'high' ? 'high' : 'standard');
+    const escalationModels = isExamMode && Array.isArray(deepseekConfig?.examDoubtReviewModels)
+        ? deepseekConfig.examDoubtReviewModels.map((m) => String(m || '').trim()).filter((m) => m && m !== model)
+        : [];
+    const includeSubjective = deepseekConfig?.examDoubtIncludeSubjective !== false;
 
-    if (accuracyMode === 'high' && !isVideoQuiz) {
-        const consensusRes = await dsRunHighAccuracyConsensus({
-            questions,
-            deepseekConfig,
-            options,
-            apiUrl,
-            apiKey,
-            model,
-            useThinking,
-            hasVisionImages,
-            hasEncryptedFont,
-            courseContext,
-            fetchImpl,
-            onLog,
-        });
-        if (consensusRes) {
-            return consensusRes;
-        }
-        onLog('warn', '多路复核未全部返回有效结果，自动回退单次作答重试...');
-    }
-    const textMessages = [
-        { role: 'system', content: QUIZ_SYSTEM_PROMPT },
-        {
-            role: 'user',
-            content: courseContext
-                ? `${courseContext}\n题目列表：${JSON.stringify(questions)}`
-                : JSON.stringify(questions),
-        },
-    ];
-    const visionMessages = hasVisionImages
-        ? [
-            { role: 'system', content: VISION_QUIZ_SYSTEM_PROMPT },
-            { role: 'user', content: buildVisionUserContent(questions, questionImages, hasEncryptedFont, courseContext) },
-        ]
-        : null;
-
-    let useVisionNow = Boolean(visionMessages);
-    let useThinkingNow = useThinking;
-    const maxAttempts = 3;
-
-    let lastProblem = '';
-    for (let index = 0; index < maxAttempts; index++) {
-        const effort = isVideoQuiz ? 'low' : 'medium';
-        const extra = useThinkingNow
-            ? { thinking: { type: 'enabled' }, reasoning_effort: effort, max_tokens: 8000 }
-            : { max_tokens: 8000 };
-        const body = {
-            model,
-            stream: false,
-            response_format: { type: 'json_object' },
-            ...extra,
-            messages: useVisionNow ? visionMessages : textMessages,
-        };
-
-        let response;
-        try {
-            response = await fetchImpl(apiUrl, {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    Authorization: `Bearer ${apiKey}`,
-                },
-                body: JSON.stringify(body),
-                signal: AbortSignal.timeout(120000),
+    const runPrimaryStage = async () => {
+        if (accuracyMode === 'high' && !isVideoQuiz) {
+            const consensusRes = await dsRunHighAccuracyConsensus({
+                questions,
+                deepseekConfig,
+                options,
+                apiUrl,
+                apiKey,
+                model,
+                useThinking,
+                hasVisionImages,
+                hasEncryptedFont,
+                courseContext,
+                fetchImpl,
+                onLog,
             });
-        } catch (netErr) {
-            lastProblem = `请求 DeepSeek 网络异常：${netErr?.message || netErr}`;
+            if (consensusRes) {
+                return consensusRes;
+            }
+            onLog('warn', '多路复核未全部返回有效结果，自动回退单次作答重试...');
+        }
+        const textMessages = [
+            { role: 'system', content: QUIZ_SYSTEM_PROMPT },
+            {
+                role: 'user',
+                content: courseContext
+                    ? `${courseContext}\n题目列表：${JSON.stringify(questions)}`
+                    : JSON.stringify(questions),
+            },
+        ];
+        const visionMessages = hasVisionImages
+            ? [
+                { role: 'system', content: VISION_QUIZ_SYSTEM_PROMPT },
+                { role: 'user', content: buildVisionUserContent(questions, questionImages, hasEncryptedFont, courseContext) },
+            ]
+            : null;
+
+        let useVisionNow = Boolean(visionMessages);
+        let useThinkingNow = useThinking;
+        let jsonFormatNow = true;
+        const maxAttempts = 3;
+
+        let lastProblem = '';
+        for (let index = 0; index < maxAttempts; index++) {
+            const effort = isVideoQuiz ? 'low' : 'medium';
+            const extra = useThinkingNow
+                ? { thinking: { type: 'enabled' }, reasoning_effort: effort, max_tokens: 8000 }
+                : { max_tokens: 8000 };
+            const body = {
+                model,
+                stream: false,
+                ...extra,
+                messages: useVisionNow ? visionMessages : textMessages,
+            };
+            if (jsonFormatNow) {
+                body.response_format = { type: 'json_object' };
+            }
+
+            let response;
+            try {
+                response = await fetchImpl(apiUrl, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${apiKey}`,
+                    },
+                    body: JSON.stringify(body),
+                    signal: AbortSignal.timeout(120000),
+                });
+            } catch (netErr) {
+                lastProblem = `请求 DeepSeek 网络异常：${netErr?.message || netErr}`;
+                if (index + 1 < maxAttempts) {
+                    onLog('warn', `${lastProblem}，正在自动重试一次...`);
+                    continue;
+                }
+                throw new Error(lastProblem);
+            }
+
+            const data = await response.json().catch(() => null);
+            if (!response.ok) {
+                const detail = data?.error?.message || data?.error || data?.message || '';
+                const detailStr = String(detail);
+                const isUnsupportedVision = response.status === 400 && useVisionNow &&
+                    /image|vision|multimodal|media|content.*array|unsupported.*type/i.test(detailStr);
+                if (isUnsupportedVision && index + 1 < maxAttempts) {
+                    onLog('warn', `模型 ${model} 不支持图文输入，自动降级为纯文本模式重试`);
+                    useVisionNow = false;
+                    continue;
+                }
+                if (response.status === 400 && jsonFormatNow && /response_format|json_object|structured|unsupported|invalid/i.test(detailStr)) {
+                    jsonFormatNow = false;
+                    continue;
+                }
+                const isUnsupportedParam = response.status === 400 && useThinkingNow &&
+                    /thinking|reasoning_effort|unknown|invalid|unsupported/i.test(detailStr);
+                if (isUnsupportedParam && index + 1 < maxAttempts) {
+                    onLog('warn', `模型 ${model} 不支持 thinking 参数，自动降级为标准 JSON 模式重试`);
+                    useThinkingNow = false;
+                    continue;
+                }
+                if ((response.status === 429 || response.status >= 500) && index + 1 < maxAttempts) {
+                    lastProblem = `DeepSeek API 临时错误 HTTP ${response.status}${detail ? `：${detail}` : ''}`;
+                    onLog('warn', `${lastProblem}，正在自动重试一次...`);
+                    continue;
+                }
+                throw new Error(`DeepSeek API 返回 HTTP ${response.status}${detail ? `：${detail}` : ''}`);
+            }
+
+            const choice = data?.choices?.[0];
+            const reason = choice?.finish_reason;
+            if (reason === 'length') {
+                lastProblem = `DeepSeek 输出达到长度上限（已生成 ${data.usage?.completion_tokens ?? '未知'} tokens）`;
+            } else if (reason !== 'stop') {
+                throw new Error(`DeepSeek 未正常结束（finish_reason=${reason ?? '缺失'}）`);
+            } else {
+                const parsed = extractJsonContent(choice?.message?.content);
+                if (parsed && Array.isArray(parsed.answers) && parsed.answers.length === questions.length) {
+                    const normalized = dsNormalizeRawAnswers(parsed.answers, questions, false);
+                    if (!dsValidateNormalizedAnswers(normalized, questions)) {
+                        lastProblem = 'DeepSeek 返回答案格式校验未通过';
+                    } else {
+                        const withAnalysis = dsNormalizeRawAnswers(parsed.answers, questions, true);
+                        const questionMeta = normalized.map((ans, idx) => {
+                            const q = questions[ans.id - 1] || questions[idx];
+                            const isSubj = Boolean(q && SUBJECTIVE_QUIZ_TYPES.has(q.type));
+                            const tier = isSubj ? 'subjective' : (isExamMode ? 'majority' : 'unanimous');
+                            const brief = formatAnswerBrief(ans, 120);
+                            return {
+                                id: ans.id,
+                                tier,
+                                analysis: withAnalysis[idx]?.analysis || '',
+                                voteSummary: isSubj
+                                    ? (isExamMode ? '主观题（单路回退）' : '主观题')
+                                    : (isExamMode ? '单路回退（建议核对）' : '单次作答'),
+                                candidates: brief ? [{ answer: brief, votes: 1, analysis: withAnalysis[idx]?.analysis || '' }] : [],
+                                arbitrated: false,
+                                transcribedQuestion: q?.question || '',
+                            };
+                        });
+                        return {
+                            answers: normalized,
+                            questionMeta,
+                            model: data?.model || model,
+                            usage: data?.usage || null,
+                            usedVision: useVisionNow,
+                        };
+                    }
+                } else {
+                    lastProblem = 'DeepSeek 返回空内容或 JSON 格式不完整';
+                }
+            }
+
             if (index + 1 < maxAttempts) {
                 onLog('warn', `${lastProblem}，正在自动重试一次...`);
-                continue;
+                if (useThinkingNow) useThinkingNow = false;
             }
-            throw new Error(lastProblem);
         }
 
-        const data = await response.json().catch(() => null);
-        if (!response.ok) {
-            const detail = data?.error?.message || data?.error || data?.message || '';
-            const detailStr = String(detail);
-            const isUnsupportedVision = response.status === 400 && useVisionNow &&
-                /image|vision|multimodal|media|content.*array|unsupported.*type/i.test(detailStr);
-            if (isUnsupportedVision && index + 1 < maxAttempts) {
-                onLog('warn', `模型 ${model} 不支持图文输入，自动降级为纯文本模式重试`);
-                useVisionNow = false;
-                continue;
-            }
-            const isUnsupportedParam = response.status === 400 && useThinkingNow &&
-                /thinking|reasoning_effort|unknown|invalid|unsupported/i.test(detailStr);
-            if (isUnsupportedParam && index + 1 < maxAttempts) {
-                onLog('warn', `模型 ${model} 不支持 thinking 参数，自动降级为标准 JSON 模式重试`);
-                useThinkingNow = false;
-                continue;
-            }
-            if ((response.status === 429 || response.status >= 500) && index + 1 < maxAttempts) {
-                lastProblem = `DeepSeek API 临时错误 HTTP ${response.status}${detail ? `：${detail}` : ''}`;
-                onLog('warn', `${lastProblem}，正在自动重试一次...`);
-                continue;
-            }
-            throw new Error(`DeepSeek API 返回 HTTP ${response.status}${detail ? `：${detail}` : ''}`);
-        }
+        throw new Error(`${lastProblem}；重试后仍未获得完整答案，已中止且未提交题目`);
+    };
 
-        const choice = data?.choices?.[0];
-        const reason = choice?.finish_reason;
-        if (reason === 'length') {
-            lastProblem = `DeepSeek 输出达到长度上限（已生成 ${data.usage?.completion_tokens ?? '未知'} tokens）`;
-        } else if (reason !== 'stop') {
-            throw new Error(`DeepSeek 未正常结束（finish_reason=${reason ?? '缺失'}）`);
-        } else {
-            const parsed = extractJsonContent(choice?.message?.content);
-            if (parsed && Array.isArray(parsed.answers) && parsed.answers.length === questions.length) {
-                const normalized = dsNormalizeRawAnswers(parsed.answers, questions, false);
-                const withAnalysis = dsNormalizeRawAnswers(parsed.answers, questions, true);
-                const questionMeta = normalized.map((ans, idx) => {
-                    const q = questions[ans.id - 1] || questions[idx];
-                    const isSubj = Boolean(q && SUBJECTIVE_QUIZ_TYPES.has(q.type));
-                    const tier = isSubj ? 'subjective' : (isExamMode ? 'majority' : 'unanimous');
-                    const brief = formatAnswerBrief(ans, 120);
-                    return {
-                        id: ans.id,
-                        tier,
-                        analysis: withAnalysis[idx]?.analysis || '',
-                        voteSummary: isSubj
-                            ? (isExamMode ? '主观题（单路回退）' : '主观题')
-                            : (isExamMode ? '单路回退（建议核对）' : '单次作答'),
-                        candidates: brief ? [{ answer: brief, votes: 1, analysis: withAnalysis[idx]?.analysis || '' }] : [],
-                        arbitrated: false,
-                        transcribedQuestion: q?.question || '',
-                    };
-                });
-                return {
-                    answers: normalized,
-                    questionMeta,
-                    model: data?.model || model,
-                    usage: data?.usage || null,
-                    usedVision: useVisionNow,
-                };
-            }
-            lastProblem = 'DeepSeek 返回空内容或 JSON 格式不完整';
-        }
-
-        if (index + 1 < maxAttempts) {
-            onLog('warn', `${lastProblem}，正在自动重试一次...`);
-            if (useThinkingNow) useThinkingNow = false;
-        }
+    if (!isExamMode || escalationModels.length === 0) {
+        return await runPrimaryStage();
     }
 
-    throw new Error(`${lastProblem}；重试后仍未获得完整答案，已中止且未提交题目`);
+    let primaryResult = null;
+    let primaryErr = null;
+    try {
+        primaryResult = await runPrimaryStage();
+    } catch (err) {
+        primaryErr = err;
+        onLog('warn', `初选（${model}）整体异常（${err?.message || err}），全部题目进入接力复核：${escalationModels.join(' → ')}`);
+        primaryResult = {
+            answers: [],
+            questionMeta: questions.map((q) => ({
+                id: q.id,
+                tier: 'error',
+                analysis: '',
+                voteSummary: '初选失败',
+                candidates: [],
+                arbitrated: false,
+                transcribedQuestion: q.question || '',
+            })),
+            model,
+            usage: null,
+            usedVision: false,
+        };
+    }
+
+    const escalated = await dsEscalateExamDoubtBatch({
+        questions,
+        primaryResult,
+        escalationModels,
+        includeSubjective,
+        primaryModel: model,
+        deepseekConfig,
+        apiUrl,
+        apiKey,
+        questionImages,
+        hasEncryptedFont,
+        courseContext,
+        fetchImpl,
+        onLog,
+    });
+    if (primaryErr && (!Array.isArray(escalated.answers) || escalated.answers.length === 0)) {
+        throw primaryErr;
+    }
+    return escalated;
 }
 
 export async function testDeepSeekConnection(deepseekConfig, fetchImpl = fetch) {
@@ -1298,4 +1900,311 @@ export async function requestDeepSeekReview(questions, firstAnswers, deepseekCon
     }
 
     throw new Error(`${lastProblem || '复审答案格式无效'}`);
+}
+
+// ==================== 考试附件题生成与视觉自检 ====================
+
+export function resolveExamAttachmentModel(deepseekConfig) {
+    const explicit = String(deepseekConfig?.examAttachmentModel || '').trim();
+    if (explicit) return explicit;
+    const doubtList = Array.isArray(deepseekConfig?.examDoubtReviewModels)
+        ? deepseekConfig.examDoubtReviewModels.map((m) => String(m || '').trim()).filter(Boolean)
+        : [];
+    if (doubtList.length > 0) return doubtList[0];
+    return String(deepseekConfig?.model || 'deepseek-v4.1-flash').trim() || 'deepseek-v4.1-flash';
+}
+
+const EXAM_ATTACHMENT_SYSTEM_PROMPT = `你是高校考试附件作答专家，负责根据题干、配图、老师提供的模板素材与格式要求，判断是否真的需要上传附件，并产出结构化的可程序化生成规格 JSON。
+你必须只返回一个合法 JSON 对象，不要输出任何额外解释或 Markdown 围栏外文字。
+
+JSON 顶层结构：
+{
+  "requiresUpload": true,
+  "needsManual": false,
+  "manualReason": "",
+  "complexity": "low",
+  "companionText": "若页面同时有文本框，可填简短配套文字说明；无则留空",
+  "format": "dwg|dxf|docx|xlsx|pdf|png|jpg|py|c|cpp|java|js|html|zip|txt",
+  "filename": "规范的文件名（含扩展名）",
+  "summary": "简明概括生成的文件内容（不超过 80 字）",
+  "spec": { ... }
+}
+
+判定与格式规范：
+1. 双重判定防误伤：如果题目带有文字编辑框（hasTextField=true），且题干只是普通简答/论述/计算题、并未要求上传文件/图纸/文档/表格/代码包/拍照图片，必须返回 "requiresUpload": false，并在 companionText 中直接给出完整文字答案。
+2. 复杂度评估：如果是极其复杂的三维建模、数十项公差配合的复杂装配图、必须使用专有软件工程文件（如 .psd/.sldprt/.max/.pbix）或无法程序化生成的实拍照片/手写签名，请设 "needsManual": true、"complexity": "high"，并在 manualReason 中说明原因（可同时提供参考思路在 summary 中）。
+3. 各格式 spec 严格约定：
+   - CAD（format 为 "dwg" 或 "dxf"）：
+     spec = {
+       "title": "图纸名称",
+       "layers": [{ "name": "OUTLINE", "color": 7, "linetype": "CONTINUOUS" }, { "name": "CENTER", "color": 1, "linetype": "CENTER" }, { "name": "DIMENSION", "color": 5, "linetype": "CONTINUOUS" }],
+       "entities": [
+         { "type": "line", "x1": 0, "y1": 0, "x2": 100, "y2": 0, "layer": "OUTLINE" },
+         { "type": "rect", "x": 0, "y": 0, "width": 100, "height": 60, "layer": "OUTLINE" },
+         { "type": "circle", "cx": 50, "cy": 30, "r": 15, "layer": "OUTLINE" },
+         { "type": "arc", "cx": 50, "cy": 30, "r": 20, "startAngle": 0, "endAngle": 180, "layer": "OUTLINE" },
+         { "type": "polyline", "points": [[0,0],[40,0],[40,20]], "closed": true, "layer": "OUTLINE" },
+         { "type": "text", "x": 10, "y": -10, "text": "主视图", "height": 4, "layer": "TEXT" },
+         { "type": "dimension", "x1": 0, "y1": 0, "x2": 100, "y2": 0, "orientation": "horizontal", "offset": -12, "text": "100", "layer": "DIMENSION" }
+       ]
+     }
+     坐标单位统一毫米，Y 轴向上；请保证几何尺寸严格按题干与配图标注闭合、中心线和关键尺寸标注完整。
+   - Word（format 为 "docx"）或 PDF（format 为 "pdf"）：
+     spec = {
+       "title": "报告/作业标题",
+       "sections": [
+         { "heading": "一、标题", "level": 1, "paragraphs": ["段落1"], "bullets": ["要点1"], "code": "", "table": { "headers": ["列1","列2"], "rows": [["a","b"]] } }
+       ]
+     }
+   - Excel（format 为 "xlsx"）：
+     spec = {
+       "sheets": [
+         { "name": "Sheet1", "rows": [["项目","数值","合计"], ["A", 10, "=B2*2"], ["总计", "=SUM(B2:B2)", "=SUM(C2:C2)"]] }
+       ]
+     }
+     数值尽量用纯数字，汇总/均值/条件统计使用真实 Excel 公式（以 "=" 开头）。
+   - 图表/流程图/公式推导图（format 为 "png" 或 "jpg"）：
+     spec = {
+       "title": "图表标题",
+       "width": 900,
+       "height": 620,
+       "svg": "<svg xmlns=\\"http://www.w3.org/2000/svg\\" width=\\"860\\" height=\\"560\\" viewBox=\\"0 0 860 560\\">...</svg>"
+     }
+     或提供清晰排版的 spec.html（白底黑字、清晰坐标/箭头/公式）。
+   - 代码或压缩包（format 为 "py"/"c"/"cpp"/"java"/"js"/"html"/"txt"/"zip"）：
+     spec = {
+       "files": [{ "name": "main.py", "content": "完整可运行代码" }]
+     }
+     多文件工程请把 format 设为 "zip" 并给出每个文件的相对路径与完整源码。`;
+
+const EXAM_ATTACHMENT_VISUAL_CHECK_PROMPT = `你是高校工程制图与图表质检专家。你将收到一道考试附件题的题干（以及可能附带的原始参考图）和我们程序生成的附件预览图。
+请严格比对生成结果是否符合题干要求（几何轮廓是否闭合、尺寸标注是否准确无重叠、文字/图表是否清晰完整、比例是否严重失真）。
+请只返回一个合法 JSON 对象：
+{
+  "pass": true,
+  "needsManual": false,
+  "issues": "存在的问题摘要（通过时留空或写“图面清晰、尺寸与题意一致”）",
+  "fixPrompt": "若 pass=false 且可程序修正，给出具体坐标/元素修改建议；若超出程序绘制能力，设 needsManual=true"
+}`;
+
+async function dsCallStructuredJson({
+    apiUrl,
+    apiKey,
+    model,
+    messages,
+    fetchImpl = fetch,
+    maxTokens = 8000,
+    timeoutMs = 120000,
+    temperature = 0.2,
+    useThinking = false,
+}) {
+    const isNonDeepSeek = !/deepseek/i.test(model);
+    let thinkNow = Boolean(useThinking) && !isNonDeepSeek;
+    let effortOnlyNow = Boolean(useThinking) && isNonDeepSeek;
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+        const body = {
+            model,
+            stream: false,
+            temperature,
+            max_tokens: maxTokens,
+            messages,
+        };
+        if (effortOnlyNow) {
+            body.reasoning_effort = 'medium';
+        } else if (thinkNow) {
+            body.thinking = { type: 'enabled' };
+            body.reasoning_effort = 'medium';
+        }
+        let response;
+        try {
+            response = await fetchImpl(apiUrl, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${apiKey}`,
+                },
+                body: JSON.stringify(body),
+                signal: AbortSignal.timeout(timeoutMs),
+            });
+        } catch (err) {
+            if (attempt === 0) {
+                thinkNow = false;
+                effortOnlyNow = false;
+                continue;
+            }
+            throw err;
+        }
+        const data = await response.json().catch(() => null);
+        if (!response.ok) {
+            const detail = data?.error?.message || data?.error || data?.message || '';
+            if (attempt === 0 && (thinkNow || effortOnlyNow) && /thinking|reasoning|unsupported|unknown|invalid/i.test(String(detail))) {
+                thinkNow = false;
+                effortOnlyNow = false;
+                continue;
+            }
+            throw new Error(`HTTP ${response.status}${detail ? `：${detail}` : ''}`);
+        }
+        const choice = data?.choices?.[0];
+        const parsed = extractJsonContent(choice?.message?.content);
+        if (parsed && typeof parsed === 'object') {
+            return { parsed, model: data?.model || model, usage: data?.usage || null };
+        }
+        if (attempt === 0) continue;
+        throw new Error('附件生成模型未返回有效 JSON');
+    }
+    throw new Error('附件生成调用失败');
+}
+
+export async function requestExamAttachmentGeneration(questionInfo, deepseekConfig, options = {}) {
+    const fetchImpl = options.fetchImpl || fetch;
+    const apiKey = String(deepseekConfig?.apiKey || '').trim();
+    if (!apiKey) {
+        throw new Error('未配置 DeepSeek API Key，请先在设置中填写 API Key');
+    }
+    const apiUrl = buildChatCompletionsUrl(deepseekConfig?.baseUrl);
+    const model = String(options.model || resolveExamAttachmentModel(deepseekConfig)).trim();
+    const useThinking = deepseekConfig?.enableThinking !== false && /flash|reasoner|r1/i.test(model);
+
+    const promptObj = {
+        type: questionInfo?.type || '操作题',
+        question: String(questionInfo?.question || '').slice(0, 3000),
+        hasTextField: Boolean(questionInfo?.hasTextField),
+        hasUploadControl: questionInfo?.hasUploadControl !== false,
+        acceptExts: Array.isArray(questionInfo?.acceptExts) ? questionInfo.acceptExts : [],
+        uploadHints: String(questionInfo?.uploadHints || ''),
+        courseContext: String(options.courseContext || ''),
+    };
+    if (questionInfo?.materialsText) {
+        promptObj.teacherMaterials = String(questionInfo.materialsText).slice(0, 12000);
+    }
+    if (options.userInstruction) {
+        promptObj.userInstruction = String(options.userInstruction).slice(0, 1000);
+    }
+    if (options.visualFeedback) {
+        promptObj.visualSelfCheckFeedback = String(options.visualFeedback).slice(0, 1000);
+    }
+    if (options.previousSpec) {
+        promptObj.previousSpec = options.previousSpec;
+    }
+
+    const stemImages = Array.isArray(options.stemImageDataUrls)
+        ? options.stemImageDataUrls.filter((u) => typeof u === 'string' && u.startsWith('data:image/'))
+        : [];
+
+    let userContent;
+    if (stemImages.length > 0) {
+        userContent = [
+            { type: 'text', text: `请根据以下考试题干、素材与配图，判断是否需要上传附件并生成结构化 JSON：\n${JSON.stringify(promptObj)}` },
+            ...stemImages.slice(0, 3).map((url) => ({ type: 'image_url', image_url: { url } })),
+        ];
+    } else {
+        userContent = `请根据以下考试题干与素材，判断是否需要上传附件并生成结构化 JSON：\n${JSON.stringify(promptObj)}`;
+    }
+
+    let result;
+    try {
+        result = await dsCallStructuredJson({
+            apiUrl,
+            apiKey,
+            model,
+            messages: [
+                { role: 'system', content: EXAM_ATTACHMENT_SYSTEM_PROMPT },
+                { role: 'user', content: userContent },
+            ],
+            fetchImpl,
+            maxTokens: 10000,
+            timeoutMs: 150000,
+            temperature: 0.2,
+            useThinking,
+        });
+    } catch (err) {
+        // 若视觉模型不支持图文，自动回退纯文本再试一次
+        if (stemImages.length > 0 && /vision|image|multimodal|unsupported|media/i.test(String(err?.message || ''))) {
+            result = await dsCallStructuredJson({
+                apiUrl,
+                apiKey,
+                model,
+                messages: [
+                    { role: 'system', content: EXAM_ATTACHMENT_SYSTEM_PROMPT },
+                    { role: 'user', content: `请根据以下考试题干与素材，判断是否需要上传附件并生成结构化 JSON：\n${JSON.stringify(promptObj)}` },
+                ],
+                fetchImpl,
+                maxTokens: 10000,
+                timeoutMs: 150000,
+                temperature: 0.2,
+                useThinking,
+            });
+        } else {
+            throw err;
+        }
+    }
+
+    const p = result.parsed || {};
+    return {
+        requiresUpload: p.requiresUpload !== false,
+        needsManual: Boolean(p.needsManual),
+        manualReason: String(p.manualReason || '').trim().slice(0, 300),
+        complexity: ['low', 'medium', 'high'].includes(p.complexity) ? p.complexity : 'medium',
+        companionText: String(p.companionText || '').trim(),
+        format: String(p.format || 'docx').trim().toLowerCase().replace(/^\./, ''),
+        filename: String(p.filename || '').trim(),
+        summary: String(p.summary || '').trim().slice(0, 300),
+        spec: p.spec && typeof p.spec === 'object' ? p.spec : {},
+        model: result.model || model,
+        usage: result.usage || null,
+        usedVision: stemImages.length > 0,
+    };
+}
+
+export async function requestExamAttachmentVisualCheck(checkInfo, deepseekConfig, options = {}) {
+    const fetchImpl = options.fetchImpl || fetch;
+    const apiKey = String(deepseekConfig?.apiKey || '').trim();
+    const previewUrl = String(checkInfo?.previewDataUrl || '');
+    if (!apiKey || !/^data:image\/(png|jpe?g|webp);base64,/i.test(previewUrl)) {
+        return { pass: true, needsManual: false, issues: '', fixPrompt: '', skipped: true, usage: null };
+    }
+    const apiUrl = buildChatCompletionsUrl(deepseekConfig?.baseUrl);
+    const model = String(options.model || resolveExamAttachmentModel(deepseekConfig)).trim();
+    const stemImages = Array.isArray(checkInfo?.stemImageDataUrls)
+        ? checkInfo.stemImageDataUrls.filter((u) => typeof u === 'string' && u.startsWith('data:image/')).slice(0, 2)
+        : [];
+
+    const content = [
+        {
+            type: 'text',
+            text: `题干：${String(checkInfo?.question || '').slice(0, 1500)}\n生成格式：${checkInfo?.format || ''}\n生成摘要：${checkInfo?.summary || ''}\n${stemImages.length ? `前 ${stemImages.length} 张为原始题干图，最后 1 张为程序生成的附件预览图。` : '下图为程序生成的附件预览图。'}请严格检查并输出 JSON：`,
+        },
+        ...stemImages.map((url) => ({ type: 'image_url', image_url: { url } })),
+        { type: 'image_url', image_url: { url: previewUrl } },
+    ];
+
+    try {
+        const res = await dsCallStructuredJson({
+            apiUrl,
+            apiKey,
+            model,
+            messages: [
+                { role: 'system', content: EXAM_ATTACHMENT_VISUAL_CHECK_PROMPT },
+                { role: 'user', content },
+            ],
+            fetchImpl,
+            maxTokens: 2000,
+            timeoutMs: 90000,
+            temperature: 0.1,
+            useThinking: false,
+        });
+        const p = res.parsed || {};
+        return {
+            pass: p.pass !== false,
+            needsManual: Boolean(p.needsManual),
+            issues: String(p.issues || '').trim().slice(0, 300),
+            fixPrompt: String(p.fixPrompt || '').trim().slice(0, 600),
+            model: res.model || model,
+            usage: res.usage || null,
+            skipped: false,
+        };
+    } catch {
+        return { pass: true, needsManual: false, issues: '视觉自检不可用，请在副窗人工核对预览图', fixPrompt: '', skipped: true, usage: null };
+    }
 }

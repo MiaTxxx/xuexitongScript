@@ -136,6 +136,28 @@ export class TrayAndNotifier {
     this._notifyRaw(payload);
   }
 
+  resetContext(profileId = '', profileLabel = '本地引擎') {
+    const iconChanged = Boolean(this.prevTrack.active);
+    this.prevTrack = {
+      profileId: String(profileId || ''),
+      targetUserId: '',
+      sessionState: 'idle',
+      crashed: false,
+      isExam: false,
+      pendingConfirmId: '',
+      examUpdatedAt: '',
+      examItemCount: 0,
+      loggedIn: null,
+      lastCompletedKey: '',
+      lastQueueLogKey: '',
+      active: false,
+      courseName: '',
+      profileLabel: String(profileLabel || '本地引擎'),
+    };
+    if (iconChanged) this._updateTrayIcon(false);
+    this.rebuildMenu();
+  }
+
   handleStateUpdate({ profileId, profileLabel, state, replay }) {
     const sess = state?.session || {};
     const tel = sess.telemetry || {};

@@ -3,10 +3,12 @@ import { existsSync, readFileSync, statfsSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { cpus, freemem, loadavg, totalmem, uptime as osUptime } from 'node:os';
 import { join } from 'node:path';
+import { detectOdaConverterPath, ODA_DOWNLOAD_URL } from './attachment-gen.mjs';
 import { browserDisplayName, findBrowserExecutable, ManagedBrowser } from './browser.mjs';
 import {
     checkLoginStatus,
     fetchCourseChapters,
+    fetchCourseExams,
     fetchEnrolledCourses,
     hasChaoxingAuthCookies,
     loginWithTerminalQr,
@@ -40,7 +42,7 @@ import {
 } from './config.mjs';
 import { formatAnswerBrief, testDeepSeekConnection } from './deepseek.mjs';
 import { maskNotifyTarget, NOTIFY_PROVIDERS, sendNotification, testNotification } from './notifier.mjs';
-import { CourseSessionRunner } from './runner.mjs';
+import { CourseSessionRunner, hasDesktopDisplay } from './runner.mjs';
 
 const WEB_SESSION_COOKIE = 'xxt_web_sid';
 const WEB_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -229,13 +231,18 @@ export function computeTotalQueueEta(activeEtas = [], pendingQueueItems = [], ma
 }
 
 function webParseCookies(cookieHeader) {
-    const out = {};
+    const out = Object.create(null);
     for (const part of String(cookieHeader || '').split(';')) {
         const idx = part.indexOf('=');
         if (idx <= 0) continue;
         const k = part.slice(0, idx).trim();
         const v = part.slice(idx + 1).trim();
-        if (k) out[k] = decodeURIComponent(v);
+        if (!k || k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        try {
+            out[k] = decodeURIComponent(v);
+        } catch {
+            out[k] = v;
+        }
     }
     return out;
 }
@@ -279,32 +286,61 @@ function webSendJson(res, status, data, extraHeaders = {}) {
     res.end(body);
 }
 
-function webReadJsonBody(req) {
+function webReadJsonBody(req, maxBytes = WEB_MAX_BODY_BYTES) {
     return new Promise((resolve, reject) => {
         const chunks = [];
         let size = 0;
+        let done = false;
+        const fail = (message, statusCode) => {
+            if (done) return;
+            done = true;
+            const err = new Error(message);
+            err.statusCode = statusCode;
+            reject(err);
+        };
+        const declaredLen = Number(req.headers['content-length']);
+        if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+            // 排空少量缓冲数据避免 Windows TCP 关闭时发 RST 导致客户端看不到 413 JSON
+            req.resume();
+            fail('请求体过大', 413);
+            return;
+        }
         req.on('data', (chunk) => {
+            if (done) return;
             size += chunk.length;
-            if (size > WEB_MAX_BODY_BYTES) {
-                reject(new Error('请求体过大'));
-                req.destroy();
+            if (size > maxBytes) {
+                chunks.length = 0;
+                req.resume();
+                fail('请求体过大', 413);
                 return;
             }
             chunks.push(chunk);
         });
         req.on('end', () => {
+            if (done) return;
             const text = Buffer.concat(chunks).toString('utf8').trim();
             if (!text) {
+                done = true;
                 resolve({});
                 return;
             }
             try {
-                resolve(JSON.parse(text));
+                const parsed = JSON.parse(text);
+                if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                    fail('请求体必须是 JSON 对象', 400);
+                    return;
+                }
+                done = true;
+                resolve(parsed);
             } catch {
-                reject(new Error('请求体不是合法 JSON'));
+                fail('请求体不是合法 JSON', 400);
             }
         });
-        req.on('error', reject);
+        req.on('error', (err) => {
+            if (done) return;
+            done = true;
+            reject(err);
+        });
     });
 }
 
@@ -545,13 +581,23 @@ export function webBuildLedgerView(ledger, config, actorUser, filterUserId = '')
 
 function webSafeConfigView(config, actorUser, targetPrefs, concurrency) {
     const browserPath = findBrowserExecutable(config.browserPath);
+    const detectedOdaPath = detectOdaConverterPath(config.odaConverterPath);
     const isAdmin = actorUser?.role === 'admin';
     const view = {
         appName: APP_NAME,
         appVersion: APP_VERSION,
         platform: process.platform,
+        hasDesktopDisplay: hasDesktopDisplay(),
         browserName: browserPath ? browserDisplayName(browserPath) : '未检测到浏览器',
         browserFound: Boolean(browserPath),
+        odaConverter: {
+            found: Boolean(detectedOdaPath),
+            downloadUrl: ODA_DOWNLOAD_URL,
+            ...(isAdmin ? {
+                configuredPath: String(config.odaConverterPath || ''),
+                detectedPath: detectedOdaPath,
+            } : {}),
+        },
         mode: targetPrefs.mode,
         playbackRate: targetPrefs.playbackRate,
         fullModePlaybackRate: targetPrefs.fullModePlaybackRate,
@@ -567,6 +613,14 @@ function webSafeConfigView(config, actorUser, targetPrefs, concurrency) {
             model: config.deepseek?.model || '',
             autoSubmit: targetPrefs.autoSubmit,
             confirmSubjective: targetPrefs.confirmSubjective === true,
+            examDoubtReviewModels: Array.isArray(config.deepseek?.examDoubtReviewModels)
+                ? config.deepseek.examDoubtReviewModels
+                : ['glm-5.3-flash', 'minimax-m4'],
+            examDoubtIncludeSubjective: config.deepseek?.examDoubtIncludeSubjective !== false,
+            examAutoNext: config.deepseek?.examAutoNext !== false,
+            examAutoSubmit: config.deepseek?.examAutoSubmit !== false,
+            examSubmitRequireNoError: config.deepseek?.examSubmitRequireNoError !== false,
+            examAttachmentModel: String(config.deepseek?.examAttachmentModel || ''),
         },
     };
     if (isAdmin) {
@@ -580,7 +634,13 @@ function webSafeConfigView(config, actorUser, targetPrefs, concurrency) {
         view.server = {
             maxConcurrentSessions: config.server?.maxConcurrentSessions || 3,
             autoResumeOnBoot: config.server?.autoResumeOnBoot !== false,
-            tokenPricePerMillionUsd: Number(config.server?.tokenPricePerMillionUsd) || 0.025,
+            tokenPricePerMillionUsd: (
+                config.server?.tokenPricePerMillionUsd !== undefined
+                && Number.isFinite(Number(config.server.tokenPricePerMillionUsd))
+                && Number(config.server.tokenPricePerMillionUsd) >= 0
+            )
+                ? Number(config.server.tokenPricePerMillionUsd)
+                : 0.025,
             notify: {
                 enabled: Boolean(nCfg.enabled),
                 provider: NOTIFY_PROVIDERS.includes(nCfg.provider) ? nCfg.provider : 'pushplus',
@@ -600,7 +660,7 @@ function webSafeConfigView(config, actorUser, targetPrefs, concurrency) {
     return view;
 }
 
-function webBuildHtml() {
+export function webBuildHtml() {
     return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -836,7 +896,7 @@ function webBuildHtml() {
       <div id="chaptersCard" class="card hidden">
         <h2>
           <span id="chaptersTitle">章节列表</span>
-          <div class="row">
+          <div id="chaptersActionRow" class="row">
             <button class="good" onclick="startRecommendedChapter()">一键从推荐节开始</button>
             <button class="primary" onclick="queueCurrentCourse()">确认加入排队</button>
           </div>
@@ -999,10 +1059,17 @@ function webBuildHtml() {
           <label class="field">Token 估算单价（USD / 1M Tokens）
             <input id="cfgTokenPrice" type="number" step="0.001" min="0" placeholder="0.025" />
           </label>
+          <label class="field">考试存疑接力复核模型（逗号分隔，按序串联）
+            <input id="cfgExamDoubtModels" placeholder="glm-5.3-flash, minimax-m4" />
+          </label>
         </div>
-        <div class="row" style="margin:12px 0">
+        <div class="row" style="margin:12px 0;flex-wrap:wrap;gap:14px">
           <label class="check"><input id="cfgThinking" type="checkbox" /> 开启低强度思考模式</label>
           <label class="check"><input id="cfgAutoResume" type="checkbox" /> 服务重启后自动恢复上次挂课（12 小时内有效）</label>
+          <label class="check"><input id="cfgExamDoubtSubjective" type="checkbox" /> 主观题（简答/论述）也纳入存疑复核</label>
+          <label class="check"><input id="cfgExamAutoNext" type="checkbox" /> 考试辅助：自动点击「下一题 / 下一页」</label>
+          <label class="check"><input id="cfgExamAutoSubmit" type="checkbox" /> 考试辅助：复核达标后自动交卷</label>
+          <label class="check"><input id="cfgExamRequireNoError" type="checkbox" /> 交卷前异常拦截（仍有未填 error 题时不强行交卷）</label>
         </div>
 
         <hr style="border:none;border-top:1px solid var(--border);margin:14px 0" />
@@ -1265,7 +1332,7 @@ function connectEvents(){
 }
 
 function translateSt(st){
-  const m={idle:'空闲',loading:'加载中',playing:'后台播放中',reading:'文档/音频自动完成中',paused:'已暂停',switching:'切换步骤中',quiz_loading:'测验读题中',quiz_thinking:'DeepSeek作答中',exam_waiting:'等待进入考场',exam_assist:'考试辅助(3路共识填答中)',exam_ready:'已交还控制权·待人工核对交卷',waiting_confirm:'等待确认提交',quiz_submitting:'测验提交中',stopped:'已暂停/停止',completed:'课程已全部完成',crashed:'浏览器已退出'};
+  const m={idle:'空闲',loading:'加载中',playing:'后台播放中',reading:'文档/音频自动完成中',paused:'已暂停',switching:'切换步骤中',quiz_loading:'测验读题中',quiz_thinking:'DeepSeek作答中',exam_waiting:'等待进入考场',exam_assist:'考试辅助(初选+存疑复核中)',exam_ready:'已完成当前屏(待核对或收尾)',exam_submitting:'复核通过·自动交卷中',exam_submitted:'考试已自动交卷完成',waiting_confirm:'等待确认提交',quiz_submitting:'测验提交中',stopped:'已暂停/停止',completed:'课程已全部完成',crashed:'浏览器已退出'};
   return m[st] || st || '空闲';
 }
 
@@ -1280,6 +1347,9 @@ function renderExamReviewCard(){
   const c = rep.counts || {};
   $('examReviewStats').innerHTML = [
     '<span class="pill info">总计 ' + (c.total || rep.items.length) + ' 题</span>',
+    (c.upload_manual ? '<span class="pill err">附件需人工 ' + c.upload_manual + '</span>' : ''),
+    (c.upload_pending ? '<span class="pill warn">附件待确认 ' + c.upload_pending + '</span>' : ''),
+    (c.upload_done ? '<span class="pill ok">附件已传 ' + c.upload_done + '</span>' : ''),
     (c.error ? '<span class="pill err">异常未填 ' + c.error + '</span>' : ''),
     (c.arbitrated ? '<span class="pill err">平票仲裁 ' + c.arbitrated + '</span>' : ''),
     (c.majority ? '<span class="pill warn">2:1 多数决 ' + c.majority + '</span>' : ''),
@@ -1290,13 +1360,16 @@ function renderExamReviewCard(){
 
   const onlyRisk = Boolean($('examOnlyRiskChk')?.checked);
   const visibleItems = onlyRisk
-    ? rep.items.filter(it => it.tier !== 'unanimous' && it.tier !== 'skipped_draft')
+    ? rep.items.filter(it => it.tier !== 'unanimous' && it.tier !== 'skipped_draft' && it.tier !== 'upload_done')
     : rep.items;
   if (!visibleItems.length) {
-    $('examReviewList').innerHTML = '<div class="meta">当前没有高风险或存疑题目（全部为 3:0 全一致或草稿跳过）。</div>';
+    $('examReviewList').innerHTML = '<div class="meta">当前没有高风险或存疑题目（全部为 3:0 全一致、已传附件或草稿跳过）。</div>';
     return;
   }
   const pillClsMap = {
+    upload_manual: 'err',
+    upload_pending: 'warn',
+    upload_done: 'ok',
     error: 'err',
     arbitrated: 'err',
     majority: 'warn',
@@ -1308,11 +1381,18 @@ function renderExamReviewCard(){
     const pCls = pillClsMap[it.tier] || '';
     const ansPill = it.tier === 'error'
       ? '<span class="pill err">未填' + (it.answer ? ('（候选：' + esc(it.answer) + '）') : '') + '</span>'
-      : (it.tier === 'skipped_draft'
-        ? '<span class="pill">保留草稿：' + esc(it.answer || '已有内容') + '</span>'
-        : '<span class="pill ok">已填：' + esc(it.answer || '-') + '</span>');
+      : (it.tier === 'upload_manual'
+        ? '<span class="pill err">待人工上传' + (it.answer ? ('：' + esc(it.answer)) : '') + '</span>'
+        : (it.tier === 'upload_pending'
+          ? '<span class="pill warn">待确认上传：' + esc(it.answer || '附件就绪') + '</span>'
+          : (it.tier === 'upload_done'
+            ? '<span class="pill ok">' + esc(it.answer || '已上传') + '</span>'
+            : (it.tier === 'skipped_draft'
+              ? '<span class="pill">保留草稿：' + esc(it.answer || '已有内容') + '</span>'
+              : '<span class="pill ok">已填：' + esc(it.answer || '-') + '</span>'))));
     const errHtml = it.error ? '<div class="log-error" style="font-size:12px">异常原因：' + esc(it.error) + '</div>' : '';
     const analysisHtml = it.analysis ? '<div class="exam-analysis"><strong>依据：</strong>' + esc(it.analysis) + '</div>' : '';
+    const chainHtml = it.reviewChain ? '<div class="meta" style="margin-top:4px;color:#93c5fd"><strong>复核链路：</strong>' + esc(it.reviewChain) + '</div>' : '';
     let candsHtml = '';
     if (Array.isArray(it.candidates) && it.candidates.length > 1) {
       candsHtml = '<div class="exam-cands"><strong>分歧候选：</strong>' +
@@ -1325,7 +1405,7 @@ function renderExamReviewCard(){
         '<div class="row"><span class="pill ' + pCls + '">' + esc(it.voteSummary || it.tierLabel || it.tier) + '</span>' + ansPill + '</div>' +
       '</div>' +
       '<div class="meta" style="color:#e2e8f0">' + esc(it.question || '') + '</div>' +
-      errHtml + analysisHtml + candsHtml +
+      errHtml + chainHtml + analysisHtml + candsHtml +
     '</div>';
   }).join('');
 }
@@ -1421,6 +1501,11 @@ function renderState(s){
       $('cfgThinking').checked = cfg.deepseek?.enableThinking !== false;
       $('cfgVisionQuiz').value = cfg.deepseek?.visionQuiz || 'auto';
       $('cfgAccuracyMode').value = cfg.deepseek?.quizAccuracyMode === 'standard' ? 'standard' : 'high';
+      $('cfgExamDoubtModels').value = Array.isArray(cfg.deepseek?.examDoubtReviewModels) ? cfg.deepseek.examDoubtReviewModels.join(', ') : 'glm-5.3-flash, minimax-m4';
+      $('cfgExamDoubtSubjective').checked = cfg.deepseek?.examDoubtIncludeSubjective !== false;
+      $('cfgExamAutoNext').checked = cfg.deepseek?.examAutoNext !== false;
+      $('cfgExamAutoSubmit').checked = cfg.deepseek?.examAutoSubmit !== false;
+      $('cfgExamRequireNoError').checked = cfg.deepseek?.examSubmitRequireNoError !== false;
       $('cfgMaxConc').value = String(cfg.server?.maxConcurrentSessions || 3);
       $('cfgAutoResume').checked = cfg.server?.autoResumeOnBoot !== false;
       $('cfgTokenPrice').value = String(cfg.server?.tokenPricePerMillionUsd ?? 0.025);
@@ -1457,7 +1542,9 @@ function renderState(s){
     $('dashCourseProg').textContent = repCounts?.total > 0
       ? ('已处理 ' + repCounts.total + ' 题（需重点核对 ' + (repCounts.needAttention || 0) + ' 题 · 草稿跳过 ' + (repCounts.skipped_draft || 0) + ' 题）')
       : '等待进入考场或识别题目...';
-    $('dashCourseEta').textContent = '考试辅助仅补答空白题，绝不覆写人工改动、绝不自动交卷';
+    $('dashCourseEta').textContent = (cfg?.deepseek?.examAutoSubmit !== false)
+      ? '考试辅助：DeepSeek初选 + 存疑双模型复核 → 自动下一题/交卷（未填异常自动拦截）'
+      : '考试辅助仅补答空白题，绝不覆写人工改动、绝不自动交卷';
     $('dashBar').style.width = '0%';
     $('dashTime').textContent = '考试辅助模式（本地完整浏览器窗口）';
     $('dashMeta').textContent = '模式: 考试辅助（3路共识 · 零DOM污染）';
@@ -1622,6 +1709,7 @@ async function fetchCourses(){
       $('coursesList').innerHTML = list.map((c, idx) =>
         '<div class="item"><div><strong>' + esc(c.name) + '</strong><div class="meta">' + esc(c.teacher || '') + '</div></div>' +
         '<div class="row"><button class="primary" onclick="loadCourseChapters(' + idx + ')">查看章节</button>' +
+        '<button onclick="loadCourseExams(' + idx + ')">查看考试</button>' +
         '<button class="good" onclick="queueCourseFromList(' + idx + ')">加入排队</button></div></div>'
       ).join('');
       window.__coursesCache = list;
@@ -1635,6 +1723,58 @@ async function loadCourseChapters(idx){
   if (!c) return;
   $('customUrlInput').value = c.url;
   await fetchChaptersApi(c.url, c.name);
+}
+
+async function loadCourseExams(idx){
+  const c = (window.__coursesCache || [])[idx];
+  if (!c) return;
+  toast('正在读取《' + c.name + '》的考试列表...');
+  try {
+    const res = await api('/api/exams', { method:'POST', body:{ courseUrl: c.url, courseName: c.name } });
+    const exams = res.exams || [];
+    loadedChapters = null;
+    $('chaptersCard').classList.remove('hidden');
+    $('chaptersProgBox').classList.add('hidden');
+    $('chaptersActionRow').classList.add('hidden');
+    $('chaptersTitle').textContent = (res.courseTitle || c.name) + ' — 考试列表（共 ' + exams.length + ' 场）';
+    window.__examsCache = { courseUrl: c.url, courseName: res.courseTitle || c.name, exams };
+    if (!exams.length) {
+      $('chaptersList').innerHTML = '<div class="meta">当前课程暂无考试。</div>';
+      return;
+    }
+    $('chaptersList').innerHTML = exams.map((ex, i) => {
+      const badge = ex.status === 'ready' ? '<span class="pill ok">可参加</span>'
+        : ex.status === 'completed' ? '<span class="pill info">已完成' + (ex.scoreText ? ' ' + esc(ex.scoreText) : '') + '</span>'
+        : ex.status === 'locked' ? '<span class="pill warn">未解锁</span>'
+        : '<span class="pill">' + esc(ex.status || '其他') + '</span>';
+      const meta = [ex.condition, ex.deadline].filter(Boolean).join(' · ');
+      return '<div class="item"><div><strong>' + esc(ex.title || '在线考试') + '</strong> ' + badge +
+        (meta ? '<div class="meta">' + esc(meta) + '</div>' : '') + '</div>' +
+        '<div class="row"><button class="primary" onclick="startExamFromList(' + i + ')">一键开考</button></div></div>';
+    }).join('');
+  } catch(e){ toast(e.message); }
+}
+
+async function startExamFromList(idx){
+  const cache = window.__examsCache;
+  const ex = cache?.exams?.[idx];
+  if (!ex) return;
+  if (!confirm('确认启动考试辅助进入《' + (ex.title || cache.courseName) + '》？（服务端无头模式将自动进入、答题、复核并在达标后按配置交卷）')) return;
+  try {
+    await api('/api/session/start', {
+      method: 'POST',
+      body: {
+        mode: 'exam',
+        examUrl: ex.examUrl || '',
+        courseUrl: cache.courseUrl || '',
+        examTitle: ex.title || '',
+        courseName: ex.title || cache.courseName || '考试辅助',
+        autoEnterExam: true,
+      },
+    });
+    toast('已启动考试辅助，请在实时进度查看核对卡片与诊断截图');
+    switchTab('dash');
+  } catch(e){ toast(e.message); }
 }
 
 async function loadChaptersFromUrl(){
@@ -1657,6 +1797,7 @@ async function fetchChaptersApi(courseUrl, courseName){
     const chs = res.chapters || [];
     const cp = res.courseProgress;
     $('chaptersCard').classList.remove('hidden');
+    $('chaptersActionRow').classList.remove('hidden');
     $('chaptersTitle').textContent = (res.courseTitle || courseName || '课程') + ' · 已解锁 ' + chs.length + ' 节';
     if (cp && (cp.tasksTotal > 0 || cp.totalUnits > 0)) {
       $('chaptersProgBox').classList.remove('hidden');
@@ -1896,6 +2037,11 @@ async function saveAdminGlobalSettings(){
       enableThinking: $('cfgThinking').checked,
       visionQuiz: $('cfgVisionQuiz').value,
       quizAccuracyMode: $('cfgAccuracyMode').value,
+      examDoubtReviewModels: $('cfgExamDoubtModels').value.split(/[,\\n，]+/).map(s => s.trim()).filter(Boolean),
+      examDoubtIncludeSubjective: $('cfgExamDoubtSubjective').checked,
+      examAutoNext: $('cfgExamAutoNext').checked,
+      examAutoSubmit: $('cfgExamAutoSubmit').checked,
+      examSubmitRequireNoError: $('cfgExamRequireNoError').checked,
     },
   };
   const newKey = $('cfgApiKey').value.trim();
@@ -2341,8 +2487,17 @@ export async function startWebServer(config, options = {}) {
     const inFlightQueueIds = new Set();
     const queueHistory = [];
     let queueDispatchBusy = false;
+    let queueDispatchPending = false;
+    let queueDispatchPendingTrigger = '';
+    let queueDispatchPendingExclude = '';
     let closingServer = false;
-    let pendingBootSessions = [];
+    let pendingBootSessions = (
+        !options.disableBootAutoResume
+        && config.server?.autoResumeOnBoot !== false
+        && Array.isArray(config.server?.lastActiveSessions)
+    )
+        ? config.server.lastActiveSessions.slice()
+        : [];
     const overviewScanState = {
         busy: false,
         scope: '',
@@ -2433,6 +2588,7 @@ export async function startWebServer(config, options = {}) {
                 logs: [],
                 activeRunner: null,
                 activeMode: '',
+                examOverrides: null,
                 activeCourseName: '',
                 activeCourseUrl: '',
                 courseProgress: null,
@@ -2442,6 +2598,7 @@ export async function startWebServer(config, options = {}) {
                 examReport: null,
                 sessionCrashed: false,
                 sessionStarting: false,
+                startSeq: 0,
                 lookupBusy: false,
                 completedHandled: false,
                 lastCompletedCourse: null,
@@ -2607,33 +2764,43 @@ export async function startWebServer(config, options = {}) {
         scheduleUserBroadcast(rt);
     };
 
-    const buildRunnerConfigForUser = (rt) => ({
-        ...config,
-        mode: rt.prefs.mode,
-        playbackRate: rt.prefs.playbackRate,
-        fullModePlaybackRate: rt.prefs.fullModePlaybackRate,
-        autoAdvanceNoVideo: rt.prefs.autoAdvanceNoVideo,
-        autoCompleteDocAudio: rt.prefs.autoCompleteDocAudio !== false,
-        lastCourseName: rt.activeCourseName || rt.prefs.lastCourseName || '',
-        lastCourseUrl: rt.prefs.lastCourseUrl || '',
-        deepseek: {
-            ...config.deepseek,
-            autoSubmit: rt.prefs.autoSubmit,
-            confirmSubjective: rt.prefs.confirmSubjective === true,
-        },
-    });
+    const buildRunnerConfigForUser = (rt) => {
+        const preserveExam = rt.activeMode === 'exam' || rt.activeRunner?.config?.mode === 'exam';
+        return {
+            ...config,
+            mode: preserveExam ? 'exam' : rt.prefs.mode,
+            playbackRate: rt.prefs.playbackRate,
+            fullModePlaybackRate: rt.prefs.fullModePlaybackRate,
+            autoAdvanceNoVideo: rt.prefs.autoAdvanceNoVideo,
+            autoCompleteDocAudio: rt.prefs.autoCompleteDocAudio !== false,
+            lastCourseName: rt.activeCourseName || rt.prefs.lastCourseName || '',
+            lastCourseUrl: rt.prefs.lastCourseUrl || '',
+            deepseek: {
+                ...config.deepseek,
+                autoSubmit: rt.prefs.autoSubmit,
+                confirmSubjective: rt.prefs.confirmSubjective === true,
+                ...(preserveExam && rt.examOverrides ? rt.examOverrides : {}),
+            },
+        };
+    };
 
-    const stopUserRunner = async (rt) => {
+    const stopUserRunner = async (rt, { bumpStartSeq = true, clearExamReport = true } = {}) => {
+        if (bumpStartSeq) {
+            rt.startSeq = (rt.startSeq || 0) + 1;
+        }
         const runner = rt.activeRunner;
         rt.activeRunner = null;
         rt.activeMode = '';
+        rt.examOverrides = null;
         rt.activeCourseName = '';
         rt.activeCourseUrl = '';
         rt.courseProgress = null;
         rt.etaTracker = null;
         rt.latestTelemetry = null;
         rt.pendingConfirm = null;
-        rt.examReport = null;
+        if (clearExamReport) {
+            rt.examReport = null;
+        }
         rt.sessionCrashed = false;
         rt.completedHandled = false;
         if (runner) {
@@ -2663,16 +2830,6 @@ export async function startWebServer(config, options = {}) {
         if (rt.sessionStarting) {
             throw new Error('你的课程正在启动中，请稍候');
         }
-        const maxConc = config.server?.maxConcurrentSessions || 3;
-        const othersActive = countActiveSessions(rt.userId);
-        if (othersActive >= maxConc) {
-            const err = new Error(`服务器当前同时挂课人数已达上限（${othersActive}/${maxConc}），请稍候再试或联系管理员调整并发上限`);
-            err.statusCode = 429;
-            throw err;
-        }
-        if (rt.qrState.active) {
-            await cancelUserQr(rt);
-        }
         const studyUrl = String(body.studyUrl || '').trim();
         const courseUrl = String(body.courseUrl || '').trim();
         const examUrl = String(body.examUrl || '').trim();
@@ -2689,24 +2846,62 @@ export async function startWebServer(config, options = {}) {
             err.statusCode = 400;
             throw err;
         }
+        const maxConc = config.server?.maxConcurrentSessions || 3;
+        const othersActive = countActiveSessions(rt.userId);
+        if (othersActive >= maxConc) {
+            const err = new Error(`服务器当前同时挂课人数已达上限（${othersActive}/${maxConc}），请稍候再试或联系管理员调整并发上限`);
+            err.statusCode = 429;
+            throw err;
+        }
 
         rt.sessionStarting = true;
+        const myStartSeq = ++rt.startSeq;
         rt.etaTracker = webCreateEtaTracker();
         rt.completedHandled = false;
         rt.lastCompletedCourse = null;
         broadcastAllConcurrency();
+        let activeRunnerRef = null;
+        const ensureStillActive = async (runner) => {
+            if (closingServer || rt.startSeq !== myStartSeq || rt.activeRunner !== runner || !findServerUser(config, rt.userId)) {
+                await runner.stop().catch(() => {});
+                const err = new Error('会话已被取消或账号已移除');
+                err.statusCode = 409;
+                throw err;
+            }
+        };
         try {
-            await stopUserRunner(rt);
+            if (rt.qrState.active) {
+                await cancelUserQr(rt);
+            }
+            if (closingServer || rt.startSeq !== myStartSeq || !findServerUser(config, rt.userId)) {
+                const err = new Error('会话已取消、服务正在关闭或账号已移除');
+                err.statusCode = 409;
+                throw err;
+            }
+            await stopUserRunner(rt, { bumpStartSeq: false });
+            if (closingServer || rt.startSeq !== myStartSeq || !findServerUser(config, rt.userId)) {
+                const err = new Error('会话已取消、服务正在关闭或账号已移除');
+                err.statusCode = 409;
+                throw err;
+            }
             rt.etaTracker = webCreateEtaTracker();
             const courseName = String(body.courseName || (isExam ? '考试辅助' : '学习通课程')).trim();
             rt.activeMode = isExam ? 'exam' : rt.prefs.mode;
             rt.activeCourseName = courseName;
             rt.activeCourseUrl = targetUrl;
 
+            rt.examOverrides = null;
+            if (isExam) {
+                const overrides = {};
+                if (typeof body.examAutoNext === 'boolean') overrides.examAutoNext = body.examAutoNext;
+                if (typeof body.examAutoSubmit === 'boolean') overrides.examAutoSubmit = body.examAutoSubmit;
+                if (typeof body.examSubmitRequireNoError === 'boolean') overrides.examSubmitRequireNoError = body.examSubmitRequireNoError;
+                if (typeof body.examDoubtIncludeSubjective === 'boolean') overrides.examDoubtIncludeSubjective = body.examDoubtIncludeSubjective;
+                if (Object.keys(overrides).length > 0) rt.examOverrides = overrides;
+            }
+            const runnerConfig = buildRunnerConfigForUser(rt);
             const runner = new CourseSessionRunner({
-                config: isExam
-                    ? { ...buildRunnerConfigForUser(rt), mode: 'exam' }
-                    : buildRunnerConfigForUser(rt),
+                config: runnerConfig,
                 dataDir: rt.dataDir,
                 courseName,
                 onLog: (lvl, msg) => pushUserLog(rt, lvl, msg),
@@ -2757,11 +2952,29 @@ export async function startWebServer(config, options = {}) {
                         message: `课程《${rt.activeCourseName || '当前课程'}》共 ${confirmInfo?.answers?.length || 0} 道题，已自动填好答案，请前往控制台确认是否提交。`,
                     });
                 },
-                onCourseCompleted: () => {
+                onCourseCompleted: (extra = {}) => {
                     if (rt.completedHandled) return;
                     rt.completedHandled = true;
                     const doneCourse = rt.activeCourseName || rt.prefs.lastCourseName || '当前课程';
                     rt.lastCompletedCourse = { courseName: doneCourse, completedTime: webNowTimeStr() };
+                    const isExamDone = Boolean(extra?.isExam || isExam);
+                    if (isExamDone) {
+                        const msg = extra?.summary || `考试《${doneCourse}》已自动交卷完成`;
+                        pushUserLog(rt, 'success', `${msg}，3 秒后自动停止考试辅助并关闭浏览器（核对报告仍可查看）...`);
+                        fireNotify({
+                            event: 'courseCompleted',
+                            userId: rt.userId,
+                            courseName: doneCourse,
+                            title: `[${rt.userId}] 考试已自动交卷完成`,
+                            message: `${msg}。系统将在 3 秒后自动结束考试辅助，外部核对报告已保留。`,
+                        });
+                        scheduleUserBroadcast(rt);
+                        setTimeout(() => {
+                            if (rt.activeRunner !== runner) return;
+                            stopUserRunner(rt, { clearExamReport: false }).catch(() => {});
+                        }, 3000);
+                        return;
+                    }
                     pushUserLog(rt, 'success', `课程《${doneCourse}》全部章节已完成！3 秒后自动释放浏览器并检查排队接力...`);
                     pushQueueHistory('completed', rt.userId, doneCourse, `${rt.userId} 已完成《${doneCourse}》`);
                     fireNotify({
@@ -2807,23 +3020,38 @@ export async function startWebServer(config, options = {}) {
                     }
                 },
             });
+            activeRunnerRef = runner;
             rt.activeRunner = runner;
 
             if (isExam) {
-                pushUserLog(rt, 'warn', '考试辅助模式：本地可见窗口 + 3路共识自动补答空白题，绝不覆写人工改动、绝不自动交卷');
-                await runner.startExamAssist(targetUrl);
+                const dsExamCfg = runner.config?.deepseek || {};
+                const autoFlowDesc = dsExamCfg.examAutoSubmit
+                    ? '存疑复核达标后自动下一题并自动交卷'
+                    : (dsExamCfg.examAutoNext ? '自动下一题，交卷仍需人工确认' : '绝不自动翻页/交卷');
+                const hostKindDesc = hasDesktopDisplay() ? '本地可见窗口' : '服务端无头浏览器';
+                pushUserLog(rt, 'warn', `考试辅助模式：${hostKindDesc} + DeepSeek 初选（存疑题接力 ${(dsExamCfg.examDoubtReviewModels || []).join(' → ') || '无'}）· ${autoFlowDesc}`);
+                const examTitle = String(body.examTitle || '').trim();
+                const autoEnterExam = typeof body.autoEnterExam === 'boolean' ? body.autoEnterExam : undefined;
+                await runner.startExamAssist(examUrl, {
+                    courseUrl: examUrl ? '' : (studyUrl || courseUrl),
+                    examTitle,
+                    autoEnterExam,
+                });
+                await ensureStillActive(runner);
                 broadcastAllConcurrency();
                 return { started: true };
             }
 
             if (studyUrl || /\/mycourse\/studentstudy/i.test(targetUrl)) {
+                await runner.startWithStudyUrl(targetUrl);
+                await ensureStillActive(runner);
                 rt.prefs.lastCourseUrl = targetUrl;
                 rt.prefs.lastCourseName = courseName;
                 rt.prefs = saveUserPrefs(rt.userId, rt.prefs);
-                await runner.startWithStudyUrl(targetUrl);
             } else {
                 pushUserLog(rt, 'info', '正在后台读取你的课程章节列表...');
                 const loaded = await runner.loadChapters(courseUrl);
+                await ensureStillActive(runner);
                 rt.courseProgress = loaded.courseProgress || null;
                 if (loaded.courseTitle && !/用户登录|登录/i.test(loaded.courseTitle) && (!courseName || courseName === '自定义课程' || courseName === '学习通课程')) {
                     rt.activeCourseName = loaded.courseTitle;
@@ -2847,14 +3075,12 @@ export async function startWebServer(config, options = {}) {
                 }
 
                 if (loaded.directStudyUrl) {
-                    rt.prefs.lastCourseUrl = courseUrl;
-                    rt.prefs.lastCourseName = rt.activeCourseName;
-                    rt.prefs = saveUserPrefs(rt.userId, rt.prefs);
                     await runner.startWithStudyUrl(loaded.directStudyUrl);
-                } else if (loaded.chapters.length > 0) {
+                    await ensureStillActive(runner);
                     rt.prefs.lastCourseUrl = courseUrl;
                     rt.prefs.lastCourseName = rt.activeCourseName;
                     rt.prefs = saveUserPrefs(rt.userId, rt.prefs);
+                } else if (loaded.chapters.length > 0) {
                     let chosen = null;
                     if (Number.isInteger(body.chapterIndex) && loaded.chapters[body.chapterIndex]) {
                         chosen = loaded.chapters[body.chapterIndex];
@@ -2867,6 +3093,10 @@ export async function startWebServer(config, options = {}) {
                             || loaded.chapters[0];
                     }
                     await runner.startWithChapter(chosen);
+                    await ensureStillActive(runner);
+                    rt.prefs.lastCourseUrl = courseUrl;
+                    rt.prefs.lastCourseName = rt.activeCourseName;
+                    rt.prefs = saveUserPrefs(rt.userId, rt.prefs);
                 } else {
                     throw new Error('未能从课程页提取到章节列表，请确认你已扫码登录学习通，且该课程属于当前账号（建议重新点「拉取课程列表」选课）');
                 }
@@ -2876,24 +3106,40 @@ export async function startWebServer(config, options = {}) {
             return { started: true };
         } catch (err) {
             pushUserLog(rt, 'error', `启动失败：${err?.message || err}`);
-            await stopUserRunner(rt);
+            if (activeRunnerRef && rt.activeRunner === activeRunnerRef) {
+                await stopUserRunner(rt);
+            } else if (activeRunnerRef) {
+                await activeRunnerRef.stop().catch(() => {});
+            }
             throw err;
         } finally {
             rt.sessionStarting = false;
             broadcastAllConcurrency();
+            if (!rt.activeRunner && !closingServer && !body.fromQueue) {
+                dispatchTaskQueue('session-start-ended', rt.userId).catch(() => {});
+            }
         }
     };
 
     const dispatchTaskQueue = async (trigger = 'manual', excludeUserId = '') => {
-        if (queueDispatchBusy || config.server.autoQueueEnabled === false) {
+        if (config.server.autoQueueEnabled === false || closingServer) {
+            return { started: [] };
+        }
+        if (queueDispatchBusy) {
+            if (!queueDispatchPending) {
+                queueDispatchPending = true;
+                queueDispatchPendingExclude = excludeUserId || '';
+            } else if (queueDispatchPendingExclude !== (excludeUserId || '')) {
+                queueDispatchPendingExclude = '';
+            }
+            queueDispatchPendingTrigger = trigger || 'pending';
             return { started: [] };
         }
         queueDispatchBusy = true;
         const started = [];
         try {
-            const maxConc = config.server?.maxConcurrentSessions || 3;
             let guard = 0;
-            while (countActiveSessions() < maxConc && guard < 20) {
+            while (!closingServer && config.server.autoQueueEnabled !== false && countActiveSessions() < (config.server?.maxConcurrentSessions || 3) && guard < 20) {
                 guard++;
                 const list = getTaskQueueList();
                 const candidate = list.find((item) => {
@@ -2959,6 +3205,16 @@ export async function startWebServer(config, options = {}) {
         } finally {
             queueDispatchBusy = false;
             broadcastAllConcurrency();
+            if (queueDispatchPending && !closingServer && config.server.autoQueueEnabled !== false) {
+                const nextTrigger = queueDispatchPendingTrigger || 'pending';
+                const nextExclude = queueDispatchPendingExclude;
+                queueDispatchPending = false;
+                queueDispatchPendingTrigger = '';
+                queueDispatchPendingExclude = '';
+                setImmediate(() => {
+                    dispatchTaskQueue(nextTrigger, nextExclude).catch(() => {});
+                });
+            }
         }
         return { started };
     };
@@ -2994,7 +3250,13 @@ export async function startWebServer(config, options = {}) {
     const htmlPage = webBuildHtml();
 
     const server = createServer(async (req, res) => {
-        const reqUrl = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
+        let reqUrl;
+        try {
+            reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+        } catch {
+            webSendJson(res, 400, { error: '无效请求地址' });
+            return;
+        }
         const pathname = reqUrl.pathname;
         const method = req.method || 'GET';
 
@@ -3164,12 +3426,11 @@ export async function startWebServer(config, options = {}) {
                         config.server.passwordHash = hash;
                     }
                     saveConfig(config);
-                    const targetRt = userRuntimes.get(target.id);
-                    if (targetRt) {
-                        for (const sub of Array.from(targetRt.sseClients)) {
+                    for (const urt of userRuntimes.values()) {
+                        for (const sub of Array.from(urt.sseClients)) {
                             if (sub.actorUserId === target.id) {
                                 try { sub.res.end(); } catch { /* ignore */ }
-                                targetRt.sseClients.delete(sub);
+                                urt.sseClients.delete(sub);
                             }
                         }
                     }
@@ -3202,7 +3463,12 @@ export async function startWebServer(config, options = {}) {
                         webSendJson(res, 404, { error: '用户不存在' });
                         return;
                     }
+                    // 先移除用户配置与排队项，确保并发 SSE/startUserSession 立刻感知用户已删除
+                    config.server.users.splice(idx, 1);
+                    config.server.taskQueue = getTaskQueueList().filter((item) => item.userId !== targetId);
+                    saveConfig(config);
                     const targetRt = userRuntimes.get(targetId);
+                    const hadActive = Boolean(targetRt && (targetRt.activeRunner || targetRt.sessionStarting));
                     if (targetRt) {
                         for (const sub of Array.from(targetRt.sseClients)) {
                             try { sub.res.end(); } catch { /* ignore */ }
@@ -3212,11 +3478,11 @@ export async function startWebServer(config, options = {}) {
                         await stopUserRunner(targetRt);
                         userRuntimes.delete(targetId);
                     }
-                    config.server.users.splice(idx, 1);
-                    config.server.taskQueue = getTaskQueueList().filter((item) => item.userId !== targetId);
-                    saveConfig(config);
                     removeUserDataDir(targetId);
                     broadcastAllConcurrency();
+                    if (hadActive) {
+                        dispatchTaskQueue('admin-delete', targetId).catch(() => {});
+                    }
                     webSendJson(res, 200, { ok: true });
                     return;
                 }
@@ -3523,6 +3789,39 @@ export async function startWebServer(config, options = {}) {
                 return;
             }
 
+            if (method === 'POST' && pathname === '/api/exams') {
+                const body = await webReadJsonBody(req);
+                const courseUrl = String(body.courseUrl || '').trim();
+                if (!webIsChaoxingUrl(courseUrl)) {
+                    webSendJson(res, 400, { error: '仅支持学习通（chaoxing.com）课程链接' });
+                    return;
+                }
+                if (rt.lookupBusy) {
+                    webSendJson(res, 429, { error: '正在读取该账号的课程/考试列表，请勿重复点击' });
+                    return;
+                }
+                rt.lookupBusy = true;
+                const browser = new ManagedBrowser({
+                    browserPath: config.browserPath,
+                    cookies: loadSavedCookies(rt.dataDir),
+                    headless: true,
+                    startUrl: 'about:blank',
+                });
+                try {
+                    await browser.launch();
+                    const resExams = await fetchCourseExams(browser, courseUrl);
+                    webSendJson(res, 200, {
+                        courseUrl,
+                        courseTitle: resExams.courseTitle || body.courseName || '',
+                        exams: resExams.exams || [],
+                    });
+                } finally {
+                    rt.lookupBusy = false;
+                    await browser.close();
+                }
+                return;
+            }
+
             if (method === 'POST' && pathname === '/api/session/start') {
                 const body = await webReadJsonBody(req);
                 await startUserSession(rt, body);
@@ -3539,18 +3838,25 @@ export async function startWebServer(config, options = {}) {
             }
 
             if (method === 'POST' && pathname === '/api/session/control') {
+                const body = await webReadJsonBody(req);
                 if (!rt.activeRunner) {
                     webSendJson(res, 400, { error: '你当前没有运行中的课程任务' });
                     return;
                 }
-                const body = await webReadJsonBody(req);
                 const action = String(body.action || '');
+                const isExamSession = rt.activeMode === 'exam' || rt.activeRunner.config?.mode === 'exam';
+                if (isExamSession && action !== 'rerun') {
+                    webSendJson(res, 400, { error: '考试辅助模式下仅支持重新接管操作' });
+                    return;
+                }
                 if (action === 'pause') {
                     await rt.activeRunner.togglePause();
                 } else if (action === 'next') {
                     pushUserLog(rt, 'info', '远程触发：切换到下一节');
                     await rt.activeRunner.nextUnit();
                 } else if (action === 'rerun') {
+                    rt.pendingConfirm = null;
+                    rt.activeRunner.pendingConfirm = null;
                     pushUserLog(rt, 'info', '远程触发：重新注入接管页面');
                     await rt.activeRunner.rerun();
                 } else if (action === 'speed') {
@@ -3683,17 +3989,42 @@ export async function startWebServer(config, options = {}) {
                     webSendJson(res, 403, { error: '无权调整该排队项顺序' });
                     return;
                 }
-                if (direction === 'up' && idx > 0) {
-                    const tmp = list[idx - 1];
-                    list[idx - 1] = list[idx];
-                    list[idx] = tmp;
-                } else if (direction === 'down' && idx + 1 < list.length) {
-                    const tmp = list[idx + 1];
-                    list[idx + 1] = list[idx];
-                    list[idx] = tmp;
-                } else if (direction === 'top' && idx > 0) {
-                    const [picked] = list.splice(idx, 1);
-                    list.unshift(picked);
+                if (currentUser.role === 'admin') {
+                    if (direction === 'up' && idx > 0) {
+                        const tmp = list[idx - 1];
+                        list[idx - 1] = list[idx];
+                        list[idx] = tmp;
+                    } else if (direction === 'down' && idx + 1 < list.length) {
+                        const tmp = list[idx + 1];
+                        list[idx + 1] = list[idx];
+                        list[idx] = tmp;
+                    } else if (direction === 'top' && idx > 0) {
+                        const [picked] = list.splice(idx, 1);
+                        list.unshift(picked);
+                    }
+                } else {
+                    const ownPositions = [];
+                    for (let i = 0; i < list.length; i++) {
+                        if (list[i]?.userId === currentUser.id) ownPositions.push(i);
+                    }
+                    const posInOwn = ownPositions.indexOf(idx);
+                    if (direction === 'up' && posInOwn > 0) {
+                        const swapIdx = ownPositions[posInOwn - 1];
+                        const tmp = list[swapIdx];
+                        list[swapIdx] = list[idx];
+                        list[idx] = tmp;
+                    } else if (direction === 'down' && posInOwn >= 0 && posInOwn + 1 < ownPositions.length) {
+                        const swapIdx = ownPositions[posInOwn + 1];
+                        const tmp = list[swapIdx];
+                        list[swapIdx] = list[idx];
+                        list[idx] = tmp;
+                    } else if (direction === 'top' && posInOwn > 0) {
+                        const target = list[idx];
+                        for (let k = posInOwn; k > 0; k--) {
+                            list[ownPositions[k]] = list[ownPositions[k - 1]];
+                        }
+                        list[ownPositions[0]] = target;
+                    }
                 }
                 saveConfig(config);
                 broadcastAllConcurrency();
@@ -3804,9 +4135,24 @@ export async function startWebServer(config, options = {}) {
                         };
                     }
                 }
+                const isOwnScan = overviewScanState.scope === currentUser.id;
+                const scanningView = currentUser.role === 'admin'
+                    ? { ...overviewScanState }
+                    : {
+                        busy: overviewScanState.busy,
+                        scope: isOwnScan ? currentUser.id : (overviewScanState.busy ? 'other' : ''),
+                        startedAt: isOwnScan ? overviewScanState.startedAt : '',
+                        currentUserId: overviewScanState.currentUserId === currentUser.id ? currentUser.id : '',
+                        doneUsers: isOwnScan ? overviewScanState.doneUsers : 0,
+                        totalUsers: isOwnScan ? overviewScanState.totalUsers : 0,
+                        lastError: isOwnScan ? overviewScanState.lastError : '',
+                        progress: overviewScanState.currentUserId && overviewScanState.currentUserId !== currentUser.id
+                            ? (overviewScanState.busy ? '后台正在体检其他账号...' : '')
+                            : (isOwnScan ? overviewScanState.progress : ''),
+                    };
                 webSendJson(res, 200, {
                     updatedAt: cache.updatedAt || '',
-                    scanning: { ...overviewScanState },
+                    scanning: scanningView,
                     users: usersOut,
                 });
                 return;
@@ -3818,6 +4164,10 @@ export async function startWebServer(config, options = {}) {
                     return;
                 }
                 const body = await webReadJsonBody(req);
+                if (overviewScanState.busy) {
+                    webSendJson(res, 409, { error: '已有只读课程体检任务正在运行，请稍候完成后再扫描' });
+                    return;
+                }
                 const wantAll = currentUser.role === 'admin' && body.scope === 'all';
                 let targetUsers = wantAll
                     ? (config.server.users || []).slice()
@@ -3929,6 +4279,9 @@ export async function startWebServer(config, options = {}) {
                     }
                     if (typeof body.autoResumeOnBoot === 'boolean') {
                         config.server.autoResumeOnBoot = body.autoResumeOnBoot;
+                        if (!body.autoResumeOnBoot) {
+                            pendingBootSessions = [];
+                        }
                         globalChanged = true;
                     }
                     if (body.tokenPricePerMillionUsd !== undefined) {
@@ -3998,6 +4351,42 @@ export async function startWebServer(config, options = {}) {
                             config.deepseek.quizAccuracyMode = body.deepseek.quizAccuracyMode;
                             globalChanged = true;
                         }
+                        if (Array.isArray(body.deepseek.examDoubtReviewModels)) {
+                            config.deepseek.examDoubtReviewModels = body.deepseek.examDoubtReviewModels
+                                .map((m) => String(m || '').trim())
+                                .filter(Boolean);
+                            globalChanged = true;
+                        } else if (typeof body.deepseek.examDoubtReviewModels === 'string') {
+                            config.deepseek.examDoubtReviewModels = body.deepseek.examDoubtReviewModels
+                                .split(/[,\n，]+/)
+                                .map((m) => m.trim())
+                                .filter(Boolean);
+                            globalChanged = true;
+                        }
+                        if (typeof body.deepseek.examDoubtIncludeSubjective === 'boolean') {
+                            config.deepseek.examDoubtIncludeSubjective = body.deepseek.examDoubtIncludeSubjective;
+                            globalChanged = true;
+                        }
+                        if (typeof body.deepseek.examAutoNext === 'boolean') {
+                            config.deepseek.examAutoNext = body.deepseek.examAutoNext;
+                            globalChanged = true;
+                        }
+                        if (typeof body.deepseek.examAutoSubmit === 'boolean') {
+                            config.deepseek.examAutoSubmit = body.deepseek.examAutoSubmit;
+                            globalChanged = true;
+                        }
+                        if (typeof body.deepseek.examSubmitRequireNoError === 'boolean') {
+                            config.deepseek.examSubmitRequireNoError = body.deepseek.examSubmitRequireNoError;
+                            globalChanged = true;
+                        }
+                        if (typeof body.deepseek.examAttachmentModel === 'string') {
+                            config.deepseek.examAttachmentModel = body.deepseek.examAttachmentModel.trim();
+                            globalChanged = true;
+                        }
+                    }
+                    if (typeof body.odaConverterPath === 'string') {
+                        config.odaConverterPath = body.odaConverterPath.trim();
+                        globalChanged = true;
                     }
                     if (globalChanged) {
                         saveConfig(config);
@@ -4013,25 +4402,29 @@ export async function startWebServer(config, options = {}) {
                     }
                 }
 
-                if (rt.activeRunner) {
-                    rt.activeRunner.config = buildRunnerConfigForUser(rt);
-                    if (body.mode === 'v3' || body.mode === 'full') {
-                        await rt.activeRunner.switchMode(rt.prefs.mode).catch(() => {});
-                    }
-                    if (body.playbackRate !== undefined || body.fullModePlaybackRate !== undefined || body.mode === 'v3' || body.mode === 'full') {
-                        await rt.activeRunner.setSpeed(rt.activeRunner.getEffectivePlaybackRate()).catch(() => {});
-                    }
-                    if (typeof body.autoCompleteDocAudio === 'boolean') {
-                        await rt.activeRunner.setAutoCompleteDocAudio(rt.prefs.autoCompleteDocAudio !== false).catch(() => {});
-                    }
-                    if (typeof body.autoAdvanceNoVideo === 'boolean') {
-                        await rt.activeRunner.setAutoAdvanceNoVideo(Boolean(rt.prefs.autoAdvanceNoVideo)).catch(() => {});
-                    }
-                    if (typeof body.autoSubmit === 'boolean') {
-                        await rt.activeRunner.setAutoSubmit(rt.prefs.autoSubmit !== false).catch(() => {});
-                    }
-                    if (typeof body.confirmSubjective === 'boolean') {
-                        await rt.activeRunner.setConfirmSubjective(rt.prefs.confirmSubjective === true).catch(() => {});
+                const runner = rt.activeRunner;
+                if (runner && !runner.stopping) {
+                    runner.config = buildRunnerConfigForUser(rt);
+                    const isExamSession = rt.activeMode === 'exam' || runner.config?.mode === 'exam';
+                    if (!isExamSession) {
+                        if (body.mode === 'v3' || body.mode === 'full') {
+                            await runner.switchMode(rt.prefs.mode).catch(() => {});
+                        }
+                        if (rt.activeRunner === runner && !runner.stopping && (body.playbackRate !== undefined || body.fullModePlaybackRate !== undefined || body.mode === 'v3' || body.mode === 'full')) {
+                            await runner.setSpeed(runner.getEffectivePlaybackRate()).catch(() => {});
+                        }
+                        if (rt.activeRunner === runner && !runner.stopping && typeof body.autoCompleteDocAudio === 'boolean') {
+                            await runner.setAutoCompleteDocAudio(rt.prefs.autoCompleteDocAudio !== false).catch(() => {});
+                        }
+                        if (rt.activeRunner === runner && !runner.stopping && typeof body.autoAdvanceNoVideo === 'boolean') {
+                            await runner.setAutoAdvanceNoVideo(Boolean(rt.prefs.autoAdvanceNoVideo)).catch(() => {});
+                        }
+                        if (rt.activeRunner === runner && !runner.stopping && typeof body.autoSubmit === 'boolean') {
+                            await runner.setAutoSubmit(rt.prefs.autoSubmit !== false).catch(() => {});
+                        }
+                        if (rt.activeRunner === runner && !runner.stopping && typeof body.confirmSubjective === 'boolean') {
+                            await runner.setConfirmSubjective(rt.prefs.confirmSubjective === true).catch(() => {});
+                        }
                     }
                 }
                 scheduleUserBroadcast(rt);
@@ -4049,10 +4442,106 @@ export async function startWebServer(config, options = {}) {
                 return;
             }
 
+            // ===== 考试附件上传与 ODA 状态接口 =====
+            if (method === 'GET' && pathname === '/api/exam/oda-status') {
+                if (currentUser.role !== 'admin') {
+                    webSendJson(res, 403, { error: '仅管理员可探测服务器 ODA File Converter 路径' });
+                    return;
+                }
+                const probePath = reqUrl.searchParams.get('path') ?? config.odaConverterPath ?? '';
+                const detectedPath = detectOdaConverterPath(probePath);
+                webSendJson(res, 200, {
+                    found: Boolean(detectedPath),
+                    detectedPath,
+                    configuredPath: String(config.odaConverterPath || ''),
+                    downloadUrl: ODA_DOWNLOAD_URL,
+                });
+                return;
+            }
+
+            if (method === 'POST' && pathname === '/api/exam/attachment/regenerate') {
+                const body = await webReadJsonBody(req);
+                const sig = String(body.signature || '').trim();
+                const instruction = String(body.instruction || '').trim();
+                if (!rt.activeRunner || rt.activeMode !== 'exam') {
+                    webSendJson(res, 400, { error: '当前没有运行中的考试辅助任务' });
+                    return;
+                }
+                const result = await rt.activeRunner.regenerateExamAttachment(sig, instruction);
+                scheduleUserBroadcast(rt);
+                webSendJson(res, 200, { ok: true, result });
+                return;
+            }
+
+            if (method === 'POST' && pathname === '/api/exam/attachment/replace-file') {
+                const body = await webReadJsonBody(req, 22 * 1024 * 1024);
+                const sig = String(body.signature || '').trim();
+                if (!rt.activeRunner || rt.activeMode !== 'exam') {
+                    webSendJson(res, 400, { error: '当前没有运行中的考试辅助任务' });
+                    return;
+                }
+                const isLoopbackServer = host === '127.0.0.1' || host === '::1' || host === 'localhost';
+                let attachment = null;
+                if (typeof body.contentBase64 === 'string' && body.contentBase64.trim()) {
+                    const fileName = String(body.fileName || 'upload.bin').trim();
+                    attachment = await rt.activeRunner.setExamAttachmentBytes(sig, fileName, body.contentBase64);
+                } else if (typeof body.filePath === 'string' && body.filePath.trim()) {
+                    if (!isLoopbackServer) {
+                        webSendJson(res, 403, { error: '远程服务器禁止按服务器路径替换附件，请通过客户端上传文件内容' });
+                        return;
+                    }
+                    attachment = await rt.activeRunner.setExamAttachmentLocalFile(sig, body.filePath.trim());
+                } else {
+                    webSendJson(res, 400, { error: '请提供待替换的文件内容或本地路径' });
+                    return;
+                }
+                scheduleUserBroadcast(rt);
+                webSendJson(res, 200, { ok: true, attachment });
+                return;
+            }
+
+            if (method === 'POST' && pathname === '/api/exam/attachment/upload') {
+                const body = await webReadJsonBody(req);
+                const sig = String(body.signature || '').trim();
+                if (!rt.activeRunner || rt.activeMode !== 'exam') {
+                    webSendJson(res, 400, { error: '当前没有运行中的考试辅助任务' });
+                    return;
+                }
+                const result = await rt.activeRunner.uploadExamAttachmentToPage(sig);
+                scheduleUserBroadcast(rt);
+                webSendJson(res, 200, { ok: true, ...result });
+                return;
+            }
+
+            if (method === 'POST' && pathname === '/api/exam/attachment/mark-uploaded') {
+                const body = await webReadJsonBody(req);
+                const sig = String(body.signature || '').trim();
+                if (!rt.activeRunner || rt.activeMode !== 'exam') {
+                    webSendJson(res, 400, { error: '当前没有运行中的考试辅助任务' });
+                    return;
+                }
+                await rt.activeRunner.markExamAttachmentUploaded(sig);
+                scheduleUserBroadcast(rt);
+                webSendJson(res, 200, { ok: true });
+                return;
+            }
+
+            if (method === 'POST' && pathname === '/api/exam/resume-submit') {
+                if (!rt.activeRunner || rt.activeMode !== 'exam') {
+                    webSendJson(res, 400, { error: '当前没有运行中的考试辅助任务' });
+                    return;
+                }
+                const result = await rt.activeRunner.resumeExamAutoSubmit();
+                scheduleUserBroadcast(rt);
+                webSendJson(res, 200, { ok: true, ...result });
+                return;
+            }
+
             webSendJson(res, 404, { error: 'Not Found' });
         } catch (err) {
             const status = Number.isInteger(err?.statusCode) ? err.statusCode : 500;
-            webSendJson(res, status, { error: err?.message || String(err) });
+            const extraHeaders = status === 413 ? { Connection: 'close' } : {};
+            webSendJson(res, status, { error: err?.message || String(err) }, extraHeaders);
         }
     });
 

@@ -69,6 +69,14 @@ app.whenReady().then(async () => {
   engine = new LocalEngineManager({
     onStatusChange: (status) => {
       windowManager.broadcast('engine:status', status);
+      const active = store.getActive();
+      if (active.activeProfileId === LOCAL_PROFILE_ID) {
+        if (status.state === 'ready' && sseHub) {
+          sseHub.subscribe(LOCAL_PROFILE_ID, active.actAs);
+        } else if (status.state === 'error' && trayNotifier) {
+          trayNotifier.resetContext(LOCAL_PROFILE_ID, '本地引擎');
+        }
+      }
     },
   });
 
@@ -88,6 +96,10 @@ app.whenReady().then(async () => {
     },
     onStatus: (payload) => {
       windowManager.broadcast('sse:status', payload);
+      if (payload && (payload.status === 'auth_required' || payload.status === 'error') && trayNotifier) {
+        const profile = store.listProfiles().profiles.find((p) => p.id === payload.profileId);
+        trayNotifier.resetContext(payload.profileId, profile?.name || '本地引擎');
+      }
     },
     onInvalidActAs: (profileId) => {
       store.setActAs('', profileId);

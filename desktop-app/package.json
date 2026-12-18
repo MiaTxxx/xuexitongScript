@@ -1,7 +1,7 @@
 {
   "name": "xuexitong-desktop",
   "productName": "学习通桌面端",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "超星学习通双模一体桌面客户端（本地引擎 + 远程多用户服务器 · Windows 11 Fluent UI）",
   "author": "xuexitongScript",
   "private": true,

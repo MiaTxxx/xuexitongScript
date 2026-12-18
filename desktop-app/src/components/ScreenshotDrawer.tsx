@@ -34,8 +34,8 @@ export function ScreenshotDrawer({ open, onClose, fetchScreenshot, onNotify }: S
     } finally {
       if (seq === reqSeqRef.current) {
         setLoading(false);
+        inFlightRef.current = false;
       }
-      inFlightRef.current = false;
     }
   }, [fetchScreenshot]);
 

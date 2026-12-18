@@ -109,40 +109,58 @@ export function TitleBar({
 
   return (
     <header
-      className="app-drag flex items-center justify-between h-[40px] shrink-0 pl-3 select-none relative z-30"
-      style={{ background: 'var(--fl-mica)' }}
+      className="app-drag flex items-center justify-between h-[42px] shrink-0 pl-3.5 select-none relative z-30"
+      style={{ background: 'transparent' }}
     >
       {/* 左侧品牌 */}
       <div className="flex items-center gap-2.5 min-w-0">
         <div
-          className="w-[18px] h-[18px] rounded-[5px] flex items-center justify-center shrink-0"
-          style={{ background: 'var(--fl-accent)', color: 'var(--fl-on-accent)' }}
+          className="w-[22px] h-[22px] rounded-[7px] flex items-center justify-center shrink-0"
+          style={{
+            background: 'var(--fl-accent-grad)',
+            color: '#ffffff',
+            boxShadow: '0 4px 12px -2px var(--fl-accent-glow), inset 0 1px 0 rgba(255, 255, 255, 0.35)',
+          }}
         >
-          <Check size={12} strokeWidth={3} />
+          <Check size={13} strokeWidth={3} />
         </div>
-        <span className="text-[12.5px] font-semibold tracking-tight truncate">学习通桌面端</span>
+        <span className="text-[13px] font-semibold tracking-tight truncate">学习通桌面端</span>
 
-        {/* 环境切换胶囊 */}
+        {/* 环境切换毛玻璃胶囊 */}
         <div ref={wrapRef} className="app-no-drag relative ml-1.5">
           <button
             type="button"
             onClick={() => setMenuOpen((v) => !v)}
-            className="flex items-center gap-2 h-[28px] px-2.5 rounded-full text-[12px] font-medium border cursor-pointer transition-colors"
+            className="flex items-center gap-2 h-[29px] px-3 rounded-full text-[12px] font-medium border cursor-pointer transition-all"
             style={{
-              background: 'var(--fl-control)',
+              background: 'var(--fl-card-strong)',
+              backdropFilter: 'blur(16px)',
               borderColor: menuOpen ? 'var(--fl-accent)' : 'var(--fl-border-strong)',
               color: 'var(--fl-text)',
+              boxShadow: menuOpen
+                ? '0 0 0 3px var(--fl-accent-soft)'
+                : '0 2px 8px -2px rgba(15, 23, 42, 0.08), inset 0 1px 0 var(--fl-specular)',
             }}
           >
-            <span className="w-2 h-2 rounded-full shrink-0" style={{ background: dotColor }} />
-            {isLocal ? <Laptop size={13} /> : <Server size={13} />}
+            <span
+              className={`fl-pulse-dot ${sseStatus === 'connected' ? 'is-pulsing' : ''}`}
+              style={{ background: dotColor }}
+            />
+            {isLocal ? <Laptop size={13} style={{ color: 'var(--fl-accent-text)' }} /> : <Server size={13} style={{ color: 'var(--fl-accent-text)' }} />}
             <span className="max-w-[160px] truncate">{activeProfile?.name || '本地引擎'}</span>
             {!isLocal && activeProfile?.baseUrl && (
               <span className="text-[11px] max-w-[140px] truncate hidden lg:inline" style={{ color: 'var(--fl-text-tertiary)' }}>
                 {activeProfile.baseUrl.replace(/^https?:\/\//i, '')}
               </span>
             )}
-            <ChevronDown size={13} style={{ color: 'var(--fl-text-tertiary)' }} />
+            <ChevronDown
+              size={13}
+              style={{
+                color: 'var(--fl-text-tertiary)',
+                transform: menuOpen ? 'rotate(180deg)' : undefined,
+                transition: 'transform 160ms ease',
+              }}
+            />
           </button>
 
           {menuOpen && (
@@ -297,7 +315,7 @@ export function TitleBar({
           type="button"
           onClick={onCycleTheme}
           title={themeTitle}
-          className="fl-btn-subtle w-[32px] h-[28px] rounded-[5px] flex items-center justify-center border-0 cursor-pointer mr-1"
+          className="fl-btn-subtle w-[32px] h-[28px] rounded-[8px] flex items-center justify-center border-0 cursor-pointer mr-1"
         >
           <ThemeIcon size={14} />
         </button>

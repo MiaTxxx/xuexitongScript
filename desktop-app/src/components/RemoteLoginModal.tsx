@@ -30,9 +30,16 @@ export function RemoteLoginModal({
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
   const savedIdRef = useRef<string | undefined>(undefined);
+  const testSeqRef = useRef(0);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      testSeqRef.current++;
+      setTesting(false);
+      return;
+    }
+    testSeqRef.current++;
+    setTesting(false);
     savedIdRef.current = mode === 'edit' ? initialProfile?.id : undefined;
     setName(initialProfile?.name || '');
     setBaseUrl(initialProfile?.baseUrl || '');
@@ -59,9 +66,11 @@ export function RemoteLoginModal({
       setTestMsg({ ok: false, text: '请先输入服务器地址' });
       return;
     }
+    const seq = ++testSeqRef.current;
     setTesting(true);
     setTestMsg(null);
     const res = await window.xxtDesktop.profile.test(baseUrl.trim());
+    if (seq !== testSeqRef.current) return;
     setTesting(false);
     if (res.ok) {
       const ver = String(res.info?.version || '');
@@ -92,13 +101,14 @@ export function RemoteLoginModal({
         return;
       }
       const existingId = savedIdRef.current;
-      const shouldClearPwd = Boolean(existingId && !remember);
+      const shouldClearPwd = Boolean(existingId && !remember && !password);
       const payload: SaveRemoteProfileInput = {
         id: existingId,
         name: name.trim(),
         baseUrl: baseUrl.trim(),
         username: username.trim() || 'admin',
-        password: remember ? password : '',
+        // 若输入了新密码，先不落盘，待 remoteLogin 校验成功后再由主进程加密保存，避免错误密码被记住
+        password: '',
         clearPassword: shouldClearPwd,
         autoLogin: remember,
       };
@@ -133,7 +143,7 @@ export function RemoteLoginModal({
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{ background: 'var(--fl-overlay)' }}
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget && !submitting) onClose();
       }}
     >
       <form onSubmit={handleSubmit} className="fl-flyout w-full max-w-[440px] p-5 flex flex-col gap-3.5">
@@ -145,6 +155,7 @@ export function RemoteLoginModal({
           <button
             type="button"
             onClick={onClose}
+            disabled={submitting}
             className="fl-btn-subtle rounded p-1 border-0 cursor-pointer"
           >
             <X size={16} />
@@ -238,7 +249,7 @@ export function RemoteLoginModal({
         )}
 
         <div className="flex items-center justify-end gap-2 pt-1">
-          <button type="button" className="fl-btn" onClick={onClose}>
+          <button type="button" className="fl-btn" onClick={onClose} disabled={submitting}>
             取消
           </button>
           <button type="submit" className="fl-btn fl-btn-primary" disabled={submitting}>

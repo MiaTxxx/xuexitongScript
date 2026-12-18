@@ -1,21 +1,87 @@
-import { appendFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { basename, extname, join, resolve, sep } from 'node:path';
+import { inspectMaterialFile, materializeAttachmentSpec } from './attachment-gen.mjs';
 import { ManagedBrowser } from './browser.mjs';
 import { fetchCourseChapters, hasChaoxingAuthCookies, openChapterStudyUrl } from './chaoxing.mjs';
 import { getDataDir, getLogFilePath, loadSavedCookies, saveCookies } from './config.mjs';
-import { buildExamReviewReport, requestDeepSeekAnswers } from './deepseek.mjs';
+import {
+    buildExamReviewReport,
+    requestDeepSeekAnswers,
+    requestExamAttachmentGeneration,
+    requestExamAttachmentVisualCheck,
+    resolveExamAttachmentModel,
+} from './deepseek.mjs';
 import { buildPageAgentScript } from './page-agent.mjs';
 
 export const RUNNER_CHAOXING_HOME_URL = 'https://i.chaoxing.com/base';
 
-export function assertExamDesktopAvailable(platform = process.platform, env = process.env) {
+export function hasDesktopDisplay(platform = process.platform, env = process.env) {
     if (platform === 'linux' && !env?.DISPLAY && !env?.WAYLAND_DISPLAY) {
+        return false;
+    }
+    return true;
+}
+
+export function assertExamDesktopAvailable(platform = process.platform, env = process.env) {
+    if (!hasDesktopDisplay(platform, env)) {
         throw new Error('考试辅助模式需要本地可见浏览器窗口，当前无桌面 Linux 环境（缺少 DISPLAY / WAYLAND_DISPLAY）不支持运行。请在带有图形桌面的本地电脑上使用考试辅助模式。');
     }
 }
 
 function delayMs(ms) {
     return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function raceWithTimeout(promise, ms) {
+    let timer = null;
+    const timeout = new Promise((resolve) => {
+        timer = setTimeout(resolve, ms);
+        if (typeof timer.unref === 'function') timer.unref();
+    });
+    return Promise.race([
+        Promise.resolve(promise).finally(() => {
+            if (timer) clearTimeout(timer);
+        }),
+        timeout,
+    ]);
+}
+
+function extractBalancedJsonObject(text, startIdx) {
+    const src = String(text || '');
+    const open = src.indexOf('{', Math.max(0, startIdx));
+    if (open < 0) return null;
+    let depth = 0;
+    let inStr = false;
+    let escaped = false;
+    const maxEnd = Math.min(src.length, open + 250000);
+    for (let i = open; i < maxEnd; i++) {
+        const ch = src[i];
+        if (inStr) {
+            if (escaped) {
+                escaped = false;
+            } else if (ch === '\\') {
+                escaped = true;
+            } else if (ch === '"') {
+                inStr = false;
+            }
+            continue;
+        }
+        if (ch === '"') {
+            inStr = true;
+        } else if (ch === '{') {
+            depth++;
+        } else if (ch === '}') {
+            depth--;
+            if (depth === 0) {
+                try {
+                    return JSON.parse(src.slice(open, i + 1));
+                } catch {
+                    return null;
+                }
+            }
+        }
+    }
+    return null;
 }
 
 function runnerFormatDuration(sec) {
@@ -85,8 +151,15 @@ export class CourseSessionRunner {
         this._allowLocalStudyUrl = Boolean(options.allowLocalStudyUrl);
         this._examSolvedSignatures = new Set();
         this._examReviewMap = new Map();
+        this._examAttachmentState = new Map();
+        this._examAttachmentDir = join(this.dataDir, 'exam-attachments', `session_${Date.now()}`);
         this._seenExamTabIds = new Set();
         this._examLoginNoticeShown = false;
+        this._loginExpiredNotified = false;
+        this._examSubmitted = false;
+        this._examAutoSubmittingNow = false;
+        this._examHeadless = false;
+        this._examAutoEnter = false;
         this.latestExamReport = null;
 
         this.browser = null;
@@ -104,8 +177,8 @@ export class CourseSessionRunner {
         this._cdpUnresponsiveCount = 0;
         this._lastHostActivityAt = 0;
         this._silentReinjectedAt = 0;
-        this.rendererProbeTimeoutMs = options.rendererProbeTimeoutMs ?? 8000;
-        this.rendererUnresponsiveLimit = options.rendererUnresponsiveLimit ?? 4;
+        this.rendererProbeTimeoutMs = options.rendererProbeTimeoutMs ?? 10000;
+        this.rendererUnresponsiveLimit = options.rendererUnresponsiveLimit ?? 5;
         this.agentSilentReinjectMs = options.agentSilentReinjectMs ?? (120 * 1000);
         this.agentSilentRecycleMs = options.agentSilentRecycleMs ?? (210 * 1000);
         this.watchdogTimer = null;
@@ -118,6 +191,20 @@ export class CourseSessionRunner {
         this._cdpCleanup = [];
     }
 
+    _isActivelyPlayingTelemetry() {
+        const curState = this.latestTelemetry?.state || '';
+        const v = this.latestTelemetry?.video;
+        const sinceInjectedMs = this.lastInjectedAt > 0 ? (Date.now() - this.lastInjectedAt) : 0;
+        return curState === 'playing' &&
+            Boolean(v?.found) &&
+            !v.paused &&
+            !v.ended &&
+            Number(v.duration || 0) > 0 &&
+            (v.readyState === undefined || Number(v.readyState) >= 2) &&
+            Number(v.currentTime || 0) >= 3 &&
+            sinceInjectedMs >= 6000;
+    }
+
     getEffectivePlaybackRate() {
         return this.config.mode === 'full'
             ? this.config.fullModePlaybackRate
@@ -126,7 +213,9 @@ export class CourseSessionRunner {
 
     async _launchFreshBrowser() {
         const isExam = this.config.mode === 'exam';
-        const headless = this._headlessOverride !== null ? this._headlessOverride : !isExam;
+        const autoHeadless = isExam ? !hasDesktopDisplay() : true;
+        const headless = this._headlessOverride !== null ? this._headlessOverride : autoHeadless;
+        this._examHeadless = Boolean(isExam && headless);
         if (isExam && !headless) {
             assertExamDesktopAvailable();
         }
@@ -158,6 +247,7 @@ export class CourseSessionRunner {
                     `后台浏览器意外退出（code=${code ?? 'null'}, signal=${signal ?? 'none'}），正在自动重启并无缝续播（第 ${this._crashRetryTimestamps.length}/3 次）...`,
                 );
                 this._recycleBrowser('crash-recovery').catch((err) => {
+                    if (this.stopping) return;
                     this.running = false;
                     if (this.watchdogTimer) {
                         clearInterval(this.watchdogTimer);
@@ -234,52 +324,169 @@ export class CourseSessionRunner {
             || (this._allowLocalStudyUrl && /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(u));
     }
 
+    _isActiveExamPaperUrl(url) {
+        const u = String(url || '').trim();
+        if (!this._isAllowedExamUrl(u)) return false;
+        return /(?:reVersionTestStartNew|reVersionExamStart|doExam|reVersionTestPaper|allPaper|exam\/test\/reVersion|testStart)/i.test(u);
+    }
+
     _isExamTabUrl(url) {
         const u = String(url || '').trim();
         if (!this._isAllowedExamUrl(u)) return false;
-        return /(?:\/exam(?:-ans)?(?:\/|\?|$)|reVersionTestStartNew|doExam|testStart|\/mooc-ans\/exam)/i.test(u);
+        return this._isActiveExamPaperUrl(u) || /(?:\/exam(?:-ans)?(?:\/|\?|$)|\/mooc-ans\/exam)/i.test(u);
     }
 
-    async startExamAssist(examUrl = '') {
+    async _enterExamFromCoursePage(courseUrl, examTitle = '') {
+        this.onLog('info', `正在无头打开课程考试列表并定位「${examTitle || '待做考试'}」...`);
+        await this.browser.navigate(courseUrl, 30000);
+        const landed = await this.browser.getCurrentUrl().catch(() => courseUrl);
+        if (/passport2\.chaoxing\.com\/login/i.test(landed)) {
+            throw new Error('学习通登录态已失效，请先在「扫码登录」页重新扫码登录');
+        }
+
+        const beforeTabs = new Set((await this.browser.listPages().catch(() => [])).map((p) => p.id));
+
+        await this.browser.evaluateAllFrames(`(() => {
+            const navs = Array.from(document.querySelectorAll('a, li, span, div')).filter((el) => {
+                if (!el.getClientRects().length) return false;
+                return (el.textContent || '').replace(/\\s+/g, '') === '考试';
+            });
+            const target = navs.find((el) => el.tagName === 'A' && el.closest('.nav-content, .left, nav, ul, .menu, .course_nav'))
+                || navs.find((el) => el.closest('.nav-content, .left, nav, ul, .menu, .course_nav'))
+                || navs.find((el) => el.tagName === 'A')
+                || navs[0];
+            if (target) { target.click(); return true; }
+            return false;
+        })()`, { timeoutMs: 5000 }).catch(() => []);
+
+        const wantedLit = JSON.stringify(String(examTitle || '').trim());
+        let clicked = false;
+        for (let attempt = 0; attempt < 8; attempt++) {
+            await delayMs(700);
+            const resList = await this.browser.evaluateAllFrames(`(() => {
+                const wanted = ${wantedLit};
+                const clean = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
+                const visible = (el) => Boolean(el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden');
+                const items = Array.from(document.querySelectorAll('.bottomList li, .examList li, .ulDiv li, .content_list li, .exam_item, tr')).filter((el) => {
+                    if (!visible(el)) return false;
+                    const t = clean(el.innerText);
+                    return t.length >= 6 && t.length <= 600 && /(待做|去考试|进入考试|继续考试|考试|Exam)/i.test(t);
+                });
+                if (!items.length) return { clicked: false };
+                let picked = null;
+                if (wanted) {
+                    picked = items.find((el) => clean(el.innerText).includes(wanted));
+                } else {
+                    picked = items.find((el) => /(待做|去考试|进入考试|继续考试)/.test(clean(el.innerText)) && !/已完成|已提交|已过期|未开始|任务点可参加考试/.test(clean(el.innerText)));
+                }
+                if (!picked) return { clicked: false };
+                const btn = picked.querySelector('a, button, .btn, .examBtn, [onclick]') || picked;
+                const href = btn.getAttribute?.('data') || btn.getAttribute?.('data-url') || btn.getAttribute?.('href') || '';
+                btn.click();
+                return { clicked: true, title: clean(picked.innerText).slice(0, 60), href };
+            })()`, { timeoutMs: 5000 }).catch(() => []);
+            const hit = resList.map((r) => r.value).find((v) => v && v.clicked);
+            if (hit) {
+                clicked = true;
+                this.onLog('info', `已点击进入考试项：${hit.title || examTitle || '目标考试'}`);
+                break;
+            }
+        }
+        if (!clicked) {
+            throw new Error(`未能在课程考试列表找到「${examTitle || '可参加的考试'}」，请直接粘贴考场直达链接重试`);
+        }
+
+        await delayMs(1800);
+        const afterPages = await this.browser.listPages().catch(() => []);
+        const newTab = afterPages.find((p) => !beforeTabs.has(p.id) && this._isAllowedExamUrl(p.url || ''));
+        if (newTab) {
+            await this.browser.attachToTarget(newTab);
+        }
+        return await this.browser.getCurrentUrl().catch(() => courseUrl);
+    }
+
+    async startExamAssist(examUrl = '', options = {}) {
         this._examSolvedSignatures.clear();
         this._examReviewMap.clear();
+        this._examAttachmentState.clear();
         this._seenExamTabIds.clear();
         this._examLoginNoticeShown = false;
+        this._examSubmitted = false;
+        this._examAutoSubmittingNow = false;
         this.latestExamReport = null;
 
         const cleanUrl = String(examUrl || '').trim();
-        const targetUrl = cleanUrl || RUNNER_CHAOXING_HOME_URL;
+        const courseUrl = String(options?.courseUrl || '').trim();
+        const examTitle = String(options?.examTitle || '').trim();
+        const willBeHeadless = this._headlessOverride !== null ? this._headlessOverride : !hasDesktopDisplay();
+        this._examAutoEnter = options?.autoEnterExam !== undefined
+            ? Boolean(options.autoEnterExam)
+            : Boolean(this._headlessOverride === null && !hasDesktopDisplay());
+
+        if (willBeHeadless && !cleanUrl && !courseUrl) {
+            throw new Error('无图形桌面服务器下无法手动点选首页，请粘贴考试链接或从课程考试列表选择具体考试启动');
+        }
+
         await this.prepareBrowser();
-        this.onLog(
-            'info',
-            cleanUrl
-                ? '正在打开本地可见浏览器窗口进入考试辅助（3路共识补答空白题，绝不覆写人工改动、绝不自动交卷）...'
-                : '正在打开本地可见浏览器窗口前往学习通首页（请自行登录并点击进入考试，系统将自动追焦新标签页并补答空白题，绝不自动交卷）...',
-        );
-        await this.browser.navigate(targetUrl, 30000);
-        const landed = await this.browser.getCurrentUrl();
+        const autoSubmitOn = Boolean(this.config.deepseek?.examAutoSubmit);
+        const autoNextOn = Boolean(this.config.deepseek?.examAutoNext);
+        const tailHint = autoSubmitOn
+            ? '初选+存疑复核后自动下一题并自动交卷'
+            : (autoNextOn ? '自动下一题，交卷仍需人工操作' : '绝不覆写人工改动、绝不自动交卷');
+        const modeDesc = this._examHeadless ? '服务端无头浏览器' : '本地可见浏览器窗口';
+
+        let landed = '';
+        const isCourseHomeUrl = /(?:mycourse\/stu|visit\/stucoursemiddle|\/course\/\d+)/i.test(cleanUrl);
+        if (cleanUrl && isCourseHomeUrl && !this._isExamTabUrl(cleanUrl) && (this._examHeadless || Boolean(examTitle))) {
+            this.onLog('info', `检测到课程主页链接，正在通过${modeDesc}自动定位并进入考试（${tailHint}）...`);
+            landed = await this._enterExamFromCoursePage(cleanUrl, examTitle);
+        } else if (cleanUrl) {
+            this.onLog('info', `正在打开${modeDesc}进入考试辅助（${tailHint}）...`);
+            await this.browser.navigate(cleanUrl, 30000);
+            landed = await this.browser.getCurrentUrl();
+        } else if (courseUrl) {
+            this.onLog('info', `正在通过${modeDesc}从课程自动进入考试（${tailHint}）...`);
+            landed = await this._enterExamFromCoursePage(courseUrl, examTitle);
+        } else {
+            this.onLog('info', `正在打开${modeDesc}前往学习通首页（请自行登录并点击进入考试，系统将自动追焦新标签页，${tailHint}）...`);
+            await this.browser.navigate(RUNNER_CHAOXING_HOME_URL, 30000);
+            landed = await this.browser.getCurrentUrl();
+        }
+        if (/passport2\.chaoxing\.com\/login/i.test(landed) && this._examHeadless) {
+            throw new Error('学习通登录态已失效，请先在「扫码登录」页重新扫码后再启动服务端考试辅助');
+        }
         if (!this._isAllowedExamUrl(landed)) {
             throw new Error(`未进入学习通页面（当前：${landed}）`);
         }
         this.running = true;
-        this.lastKnownStudyUrl = landed;
-        this.lastInjectedUrl = '';
-        this.lastInjectedAt = 0;
-        if (this.browser.currentTargetId && this._isExamTabUrl(landed)) {
-            this._seenExamTabIds.add(this.browser.currentTargetId);
+        this._loginExpiredNotified = false;
+        try {
+            this.lastKnownStudyUrl = landed;
+            this.lastInjectedUrl = '';
+            this.lastInjectedAt = 0;
+            if (this.browser.currentTargetId && this._isExamTabUrl(landed)) {
+                this._seenExamTabIds.add(this.browser.currentTargetId);
+            }
+            await this._bindPageEvents();
+            await this._ensureAgentInjected(true);
+            clearInterval(this.watchdogTimer);
+            this.watchdogTimer = setInterval(() => { this._watchdogTick().catch(() => {}); }, 2500);
+            return landed;
+        } catch (err) {
+            this.running = false;
+            if (this.watchdogTimer) {
+                clearInterval(this.watchdogTimer);
+                this.watchdogTimer = null;
+            }
+            throw err;
         }
-        await this._bindPageEvents();
-        await this._ensureAgentInjected(true);
-        clearInterval(this.watchdogTimer);
-        this.watchdogTimer = setInterval(() => { this._watchdogTick().catch(() => {}); }, 2500);
-        return landed;
     }
 
     async startMonitoring(initialUrl = '') {
-        this.running = true;
         this._cdpUnresponsiveCount = 0;
         this._lastHostActivityAt = Date.now();
         this._silentReinjectedAt = 0;
+        this._loginExpiredNotified = false;
         const currentUrl = initialUrl || await this.browser.getCurrentUrl();
         if (/passport2\.chaoxing\.com\/login/i.test(currentUrl)) {
             throw new Error('登录态已失效，页面跳转到了登录页。请返回主菜单重新登录学习通。');
@@ -287,16 +494,26 @@ export class CourseSessionRunner {
         if (!/\/mycourse\/studentstudy/i.test(currentUrl)) {
             throw new Error(`未能进入课程播放页（当前页面：${currentUrl || '空白页'}）。请检查该小节是否已开放，或使用菜单 [2] 直接粘贴课程播放页 URL。`);
         }
-        this.lastKnownStudyUrl = currentUrl;
-        await this._bindPageEvents();
-        await this._ensureAgentInjected(true);
+        this.running = true;
+        try {
+            this.lastKnownStudyUrl = currentUrl;
+            await this._bindPageEvents();
+            await this._ensureAgentInjected(true);
 
-        if (this.watchdogTimer) clearInterval(this.watchdogTimer);
-        this.watchdogTimer = setInterval(() => {
-            this._watchdogTick().catch(() => {});
-        }, 3000);
+            if (this.watchdogTimer) clearInterval(this.watchdogTimer);
+            this.watchdogTimer = setInterval(() => {
+                this._watchdogTick().catch(() => {});
+            }, 3000);
 
-        return currentUrl;
+            return currentUrl;
+        } catch (err) {
+            this.running = false;
+            if (this.watchdogTimer) {
+                clearInterval(this.watchdogTimer);
+                this.watchdogTimer = null;
+            }
+            throw err;
+        }
     }
 
     async _triggerRendererRecovery(reason, summary) {
@@ -319,11 +536,13 @@ export class CourseSessionRunner {
                 await this._recycleBrowser(reason);
                 return;
             } catch (err) {
+                if (this.stopping) return;
                 this.onLog('error', `自动恢复无头浏览器失败：${err.message}`);
             }
         } else {
             this.onLog('error', `${summary}，自动恢复次数已达上限，已停止当前任务释放槽位，请检查课程页面后重试`);
         }
+        if (this.stopping) return;
         this.running = false;
         if (this.watchdogTimer) {
             clearInterval(this.watchdogTimer);
@@ -374,9 +593,22 @@ export class CourseSessionRunner {
         });
 
         const offJsDialog = cdp.on('Page.javascriptDialogOpening', (params) => {
-            if (!this.running || this.config.mode === 'exam') return;
+            if (!this.running) return;
             const kind = params?.type || 'alert';
-            const text = String(params?.message || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+            const text = String(params?.message || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+            if (this.config.mode === 'exam') {
+                if (!this._examAutoSubmittingNow) return;
+                const hasUnansweredWarn = /未作答|还有\s*\d+\s*题|未填/.test(text);
+                const requireNoErr = this.config.deepseek?.examSubmitRequireNoError !== false;
+                if (hasUnansweredWarn && requireNoErr) {
+                    this.onLog('warn', `考场交卷弹窗提示未作答题（${text}），已安全取消自动交卷`);
+                    cdp.send('Page.handleJavaScriptDialog', { accept: false }, 3000).catch(() => {});
+                    return;
+                }
+                this.onLog('info', `考试自动交卷确认原生弹窗（${text || kind}），已自动确认`);
+                cdp.send('Page.handleJavaScriptDialog', { accept: true }, 3000).catch(() => {});
+                return;
+            }
             this.onLog('info', `检测到浏览器原生弹窗（${kind}${text ? `：${text}` : ''}），已自动确认防止页面卡死`);
             cdp.send('Page.handleJavaScriptDialog', { accept: true }, 3000).catch(() => {});
         });
@@ -403,26 +635,38 @@ export class CourseSessionRunner {
                 const pages = await this.browser.listPages();
                 const currentTab = pages.find((p) => p.id === this.browser.currentTargetId) || null;
                 const examTabs = pages.filter((p) => this._isExamTabUrl(p.url || ''));
+                const paperTabs = examTabs.filter((p) => this._isActiveExamPaperUrl(p.url || ''));
                 const busyFilling = this.latestTelemetry?.state === 'exam_assist';
                 let nextTab = null;
 
                 if (!currentTab) {
-                    nextTab = examTabs[examTabs.length - 1]
+                    nextTab = paperTabs[paperTabs.length - 1]
+                        || examTabs[examTabs.length - 1]
                         || pages.find((p) => this._isAllowedExamUrl(p.url || ''))
                         || null;
                 } else if (!busyFilling) {
-                    const newExamTab = examTabs.find(
+                    const currentIsPaper = this._isActiveExamPaperUrl(currentTab.url || '');
+                    const unseenPaperTab = paperTabs.find(
                         (p) => p.id !== this.browser.currentTargetId && !this._seenExamTabIds.has(p.id),
                     );
-                    if (newExamTab) {
-                        nextTab = newExamTab;
-                    } else if (!this._isExamTabUrl(currentTab.url || '') && examTabs.length > 0) {
-                        nextTab = examTabs[examTabs.length - 1];
+                    const unseenExamTab = currentIsPaper
+                        ? null
+                        : examTabs.find((p) => p.id !== this.browser.currentTargetId && !this._seenExamTabIds.has(p.id));
+                    if (unseenPaperTab) {
+                        nextTab = unseenPaperTab;
+                    } else if (unseenExamTab) {
+                        nextTab = unseenExamTab;
+                    } else if (!this._isExamTabUrl(currentTab.url || '') && (paperTabs.length > 0 || examTabs.length > 0)) {
+                        nextTab = paperTabs[paperTabs.length - 1] || examTabs[examTabs.length - 1];
                     }
                 }
 
-                for (const p of examTabs) {
-                    this._seenExamTabIds.add(p.id);
+                if (!busyFilling) {
+                    for (const p of examTabs) {
+                        this._seenExamTabIds.add(p.id);
+                    }
+                } else if (currentTab && this._isExamTabUrl(currentTab.url || '')) {
+                    this._seenExamTabIds.add(currentTab.id);
                 }
 
                 if (nextTab && nextTab.id !== this.browser.currentTargetId) {
@@ -469,9 +713,15 @@ export class CourseSessionRunner {
             !this.pendingConfirm &&
             !['quiz_loading', 'quiz_thinking', 'quiz_submitting', 'waiting_confirm'].includes(curState)
         ) {
-            await this._recycleBrowser('scheduled-memory-cleanup').catch((err) => {
+            await this._recycleBrowser('scheduled-memory-cleanup').catch(async (err) => {
+                if (this.stopping) return;
                 this.onLog('warn', `定时释放浏览器内存失败：${err.message}`);
-                if (!this.browser || this.browser.exited) {
+                const broken = !this.browser || this.browser.exited || !this.browser.pageCdp || this.browser.pageCdp.closed;
+                if (broken) {
+                    if (this.browser) {
+                        await this.browser.close().catch(() => {});
+                        this.browser = null;
+                    }
                     this.running = false;
                     if (this.watchdogTimer) {
                         clearInterval(this.watchdogTimer);
@@ -503,7 +753,19 @@ export class CourseSessionRunner {
                 return;
             }
         } catch {
+            this._cdpUnresponsiveCount++;
+            if (this._cdpUnresponsiveCount >= this.rendererUnresponsiveLimit) {
+                await this._triggerRendererRecovery(
+                    'cdp-listpages-unresponsive',
+                    '检测到无头浏览器调试接口持续无响应',
+                );
+            }
             return;
+        }
+
+        // 切节、播完或待确认时，优先将主标签页切回前台，避免继续对低优先级后台页发起探测
+        if (this.browser.inLowCpuBgMode && (!this._isActivelyPlayingTelemetry() || this.pendingConfirm)) {
+            await this.browser.bringPrimaryTabToFront().catch(() => {});
         }
 
         // 轻量探测标签页渲染进程是否仍响应 CDP（防止渲染主线程假死而浏览器进程存活导致永久卡死）
@@ -521,12 +783,14 @@ export class CourseSessionRunner {
                     this.lastKnownStudyUrl = browserLevelStudyUrl;
                 }
                 this._cdpUnresponsiveCount++;
-                if (this._cdpUnresponsiveCount === 2) {
+                if (this._cdpUnresponsiveCount === 1 && this.browser.inLowCpuBgMode) {
+                    await this.browser.bringPrimaryTabToFront({ force: true }).catch(() => {});
+                } else if (this._cdpUnresponsiveCount === 2) {
                     this.onLog(
                         'warn',
                         `检测到页面渲染进程无响应（${this._cdpUnresponsiveCount}/${this.rendererUnresponsiveLimit}），尝试切回前台唤醒...`,
                     );
-                    await this.browser.bringPrimaryTabToFront().catch(() => {});
+                    await this.browser.bringPrimaryTabToFront({ force: true }).catch(() => {});
                 } else if (this._cdpUnresponsiveCount >= this.rendererUnresponsiveLimit) {
                     await this._triggerRendererRecovery(
                         'renderer-unresponsive',
@@ -537,6 +801,16 @@ export class CourseSessionRunner {
                 await this._syncCookiesIfNeeded(false).catch(() => {});
                 return;
             }
+        } else {
+            this._cdpUnresponsiveCount++;
+            if (this._cdpUnresponsiveCount >= this.rendererUnresponsiveLimit) {
+                await this._triggerRendererRecovery(
+                    'cdp-disconnected',
+                    '检测到无头浏览器页面调试通道已断开',
+                );
+                return;
+            }
+            return;
         }
 
         // 若渲染进程响应正常但页面控制脚本长期完全无心跳/日志，先尝试强制重新注入，仍无恢复则重启浏览器
@@ -569,16 +843,7 @@ export class CourseSessionRunner {
         await this._syncCookiesIfNeeded(false);
 
         // 播放视频稳定加载且至少前台运行 6 秒后再切至后台省电模式（避免 90 分钟回收或切节后 Chromium 延迟后台媒体加载导致 play() 超时卡死）
-        const v = this.latestTelemetry?.video;
-        const sinceInjectedMs = this.lastInjectedAt > 0 ? (Date.now() - this.lastInjectedAt) : 0;
-        const isActivelyPlaying = curState === 'playing' &&
-            v?.found &&
-            !v.paused &&
-            Number(v.duration || 0) > 0 &&
-            (v.readyState === undefined || Number(v.readyState) >= 2) &&
-            Number(v.currentTime || 0) >= 3 &&
-            sinceInjectedMs >= 6000;
-        if (!isActivelyPlaying || this.pendingConfirm) {
+        if (!this._isActivelyPlayingTelemetry() || this.pendingConfirm) {
             await this.browser.bringPrimaryTabToFront().catch(() => {});
         } else if (this._bgDisabledForUrl !== this.lastKnownStudyUrl) {
             await this.browser.enterLowCpuBackgroundMode().catch(() => {});
@@ -591,7 +856,7 @@ export class CourseSessionRunner {
         try {
             let resumeUrl = this.lastKnownStudyUrl;
             if (this.browser && !this.browser.exited) {
-                await Promise.race([this._syncCookiesIfNeeded(true), delayMs(4000)]).catch(() => {});
+                await raceWithTimeout(this._syncCookiesIfNeeded(true), 4000).catch(() => {});
                 const liveUrl = await this.browser.pageCdp?.evaluate(
                     'window.__xxtDesktopAgent?._getCurrentStudyUrl?.() || location.href',
                     { timeoutMs: 2500 },
@@ -626,6 +891,10 @@ export class CourseSessionRunner {
                 }
             }
             this.latestTelemetry = null;
+            this.liveReplay = null;
+            this._liveTickBusy = false;
+            this.pendingConfirm = null;
+            this._loginExpiredNotified = false;
             this._bgDisabledForUrl = '';
             this._bgStallTimestamps = [];
             if (!this.running || this.stopping) return;
@@ -656,12 +925,25 @@ export class CourseSessionRunner {
             this._cdpUnresponsiveCount = 0;
             this._lastHostActivityAt = Date.now();
             this._silentReinjectedAt = 0;
+            if (!this.running || this.stopping || !this.browser) {
+                await this.browser?.close().catch(() => {});
+                this.browser = null;
+                return;
+            }
             await this._bindPageEvents();
+            if (!this.running || this.stopping || !this.browser) return;
             await this._ensureAgentInjected(true);
             const okMsg = reason === 'scheduled-memory-cleanup'
                 ? '无头浏览器内存已释放并无缝恢复挂课'
                 : '无头浏览器已重启并无缝恢复挂课';
             this.onLog('success', okMsg);
+        } catch (err) {
+            if (this.stopping || !this.running) {
+                await this.browser?.close().catch(() => {});
+                this.browser = null;
+                return;
+            }
+            throw err;
         } finally {
             this.recycling = false;
         }
@@ -682,11 +964,15 @@ export class CourseSessionRunner {
                     }
                     return;
                 }
-                const msg = '检测到学习通登录态失效，已跳转登录页，请返回菜单重新登录';
-                this.onLog('error', msg);
-                this.onAlert('loginExpired', msg);
+                if (!this._loginExpiredNotified) {
+                    this._loginExpiredNotified = true;
+                    const msg = '检测到学习通登录态失效，已跳转登录页，请返回菜单重新登录';
+                    this.onLog('error', msg);
+                    this.onAlert('loginExpired', msg);
+                }
                 return;
             }
+            this._loginExpiredNotified = false;
             if (this.config.mode === 'exam') {
                 this._examLoginNoticeShown = false;
             }
@@ -703,6 +989,10 @@ export class CourseSessionRunner {
             // 确保重新绑定 __xxtHostSend（整页跳转后需要重新绑定）
             await this.browser.pageCdp.send('Runtime.addBinding', { name: '__xxtHostSend' }).catch(() => {});
 
+            const dsExam = this.config.deepseek || {};
+            const doubtModels = Array.isArray(dsExam.examDoubtReviewModels)
+                ? dsExam.examDoubtReviewModels.map((m) => String(m || '').trim()).filter(Boolean)
+                : [];
             const script = buildPageAgentScript({
                 mode: this.config.mode,
                 playbackRate: this.getEffectivePlaybackRate(),
@@ -714,6 +1004,12 @@ export class CourseSessionRunner {
                 osMuted: this.config.mode !== 'exam',
                 examBatchSize: this.examBatchSize,
                 examSolvedSignatures: this.config.mode === 'exam' ? Array.from(this._examSolvedSignatures) : [],
+                examAutoNext: this.config.mode === 'exam' && dsExam.examAutoNext === true,
+                examAutoSubmit: this.config.mode === 'exam' && dsExam.examAutoSubmit === true,
+                examSubmitRequireNoError: dsExam.examSubmitRequireNoError !== false,
+                examHasDoubtReview: doubtModels.length > 0,
+                examAlreadySubmitted: Boolean(this._examSubmitted),
+                examAutoEnter: Boolean(this._examAutoEnter),
             });
             await this.browser.pageCdp.evaluate(script, { returnByValue: false });
             this.lastInjectedUrl = url;
@@ -893,7 +1189,7 @@ export class CourseSessionRunner {
                 const elapsedMs = Date.now() - reqStartedAt;
                 const tokens = result.usage?.total_tokens ? `（tokens: ${result.usage.total_tokens}）` : '';
                 const modeTag = result.usedVision ? ' · 视觉识题' : '';
-                this.onLog('success', `DeepSeek（${result.model}${modeTag}）返回完整答案${tokens}`);
+                this.onLog('success', `AI（${result.model}${modeTag}）返回完整答案${tokens}`);
                 const meta = {
                     model: result.model || this.config.deepseek?.model || '',
                     usedVision: Boolean(result.usedVision),
@@ -903,15 +1199,26 @@ export class CourseSessionRunner {
                     elapsedMs,
                 };
                 if (isExamMode) {
-                    this.onQuizRecord({
-                        kind: 'exam',
-                        courseName: activeCourseTitle || '考试辅助',
-                        chapterTitle: chTitle || '在线考试',
-                        questionCount: (msg.questions || []).length,
-                        score: null,
-                        gradeText: msg.batchLabel ? `考试辅助 (${msg.batchLabel})` : '考试辅助',
-                        ...meta,
-                    });
+                    const stageUsages = Array.isArray(result.stageUsages) && result.stageUsages.length > 0
+                        ? result.stageUsages
+                        : [{ stage: 'primary', model: meta.model, questionCount: (msg.questions || []).length, usedVision: meta.usedVision, usage: result.usage }];
+                    for (const su of stageUsages) {
+                        const suTag = su.stage === 'escalation' ? '存疑复核' : '初选';
+                        this.onQuizRecord({
+                            kind: 'exam',
+                            courseName: activeCourseTitle || '考试辅助',
+                            chapterTitle: chTitle || '在线考试',
+                            questionCount: Number(su.questionCount || (msg.questions || []).length),
+                            score: null,
+                            gradeText: msg.batchLabel ? `考试${suTag} (${msg.batchLabel})` : `考试${suTag}`,
+                            model: su.model || meta.model,
+                            usedVision: Boolean(su.usedVision),
+                            promptTokens: Number(su.usage?.prompt_tokens || 0),
+                            completionTokens: Number(su.usage?.completion_tokens || 0),
+                            totalTokens: Number(su.usage?.total_tokens || 0),
+                            elapsedMs: su.stage === 'primary' ? elapsedMs : 0,
+                        });
+                    }
                 } else if (isVideoQuiz) {
                     this.onQuizRecord({
                         kind: 'video',
@@ -936,6 +1243,89 @@ export class CourseSessionRunner {
             return;
         }
 
+        if (msg.type === 'prepareExamAttachment' && msg.requestId) {
+            try {
+                const res = await this._handlePrepareExamAttachment(msg);
+                await this._resolveInPage(msg.requestId, res);
+            } catch (err) {
+                this.onLog('error', `附件题处理失败（第 ${msg.questionNo || '?'} 题）：${err?.message || err}`);
+                await this._resolveInPage(msg.requestId, null, err?.message || String(err));
+            }
+            return;
+        }
+
+        if (msg.type === 'examAttachmentUploadedManual') {
+            const sig = String(msg.signature || '').trim();
+            const files = Array.isArray(msg.files) ? msg.files.filter(Boolean) : [];
+            if (sig && this._examReviewMap.has(sig)) {
+                const prev = this._examReviewMap.get(sig);
+                if (prev.tier === 'upload_pending' || prev.tier === 'upload_manual') {
+                    const updated = {
+                        ...prev,
+                        tier: 'upload_done',
+                        status: 'upload_done',
+                        answer: files.length ? `已传：${files.join(', ')}` : (prev.answer || '已手动上传'),
+                        voteSummary: '已检测到手动上传附件',
+                        error: '',
+                        attachment: {
+                            ...(prev.attachment || {}),
+                            status: 'uploaded',
+                            uploadedAt: new Date().toISOString(),
+                        },
+                    };
+                    this._examReviewMap.set(sig, updated);
+                    this._emitExamReviewReportUpdate();
+                    this.onLog('success', `检测到第 ${prev.questionNo} 题已在考场手动上传附件（${files.join(', ') || '已上传'}）`);
+                }
+            }
+            return;
+        }
+
+        if (msg.type === 'checkExamReadyToSubmit' && msg.requestId) {
+            const counts = this.latestExamReport?.counts || { total: 0, error: 0, uploadUnfinished: 0, arbitrated: 0, majority: 0, unanimous: 0 };
+            const requireNoError = this.config.deepseek?.examSubmitRequireNoError !== false;
+            const totalCount = Number(counts.total || 0);
+            const errorCount = Number(counts.error || 0);
+            const uploadUnfinished = Number(counts.uploadUnfinished || ((counts.upload_manual || 0) + (counts.upload_pending || 0)));
+            const allowSubmit = Boolean(this.config.deepseek?.examAutoSubmit === true)
+                && !this._examSubmitted
+                && totalCount > 0
+                && uploadUnfinished === 0
+                && (!requireNoError || errorCount === 0);
+            let reason = '';
+            if (!allowSubmit) {
+                if (this._examSubmitted) reason = '已执行过交卷';
+                else if (totalCount === 0) reason = '尚未积累已审核题目';
+                else if (uploadUnfinished > 0) reason = `全卷仍有 ${uploadUnfinished} 道附件上传题尚未确认上传，已安全暂停自动交卷（请在考试核对副窗预览并上传后点「继续自动交卷」）`;
+                else if (requireNoError && errorCount > 0) reason = `全卷仍有 ${errorCount} 道异常未填题，已安全拦截自动交卷`;
+                else reason = '未启用自动交卷';
+            }
+            this._examAutoSubmittingNow = allowSubmit;
+            await this._resolveInPage(msg.requestId, {
+                allowSubmit,
+                reason,
+                counts,
+            });
+            return;
+        }
+
+        if (msg.type === 'examSubmitAborted') {
+            this._examAutoSubmittingNow = false;
+            this.onAlert('pausedOrError', msg.message || '自动交卷未通过安全检查，请人工核对交卷');
+            return;
+        }
+
+        if (msg.type === 'examSubmitted') {
+            if (this._examSubmitted) return;
+            this._examSubmitted = true;
+            this._examAutoSubmittingNow = false;
+            const counts = this.latestExamReport?.counts || {};
+            const summary = `考试已自动完成交卷（共 ${counts.total || 0} 题${counts.unanimous ? `，一致 ${counts.unanimous} 题` : ''}${msg.gradeText ? `，${msg.gradeText}` : ''}）`;
+            this.onLog('success', summary);
+            this.onCourseCompleted({ isExam: true, summary, counts, gradeText: msg.gradeText || '' });
+            return;
+        }
+
         if (msg.type === 'confirmQuizSubmit') {
             this.pendingConfirm = {
                 requestId: msg.requestId,
@@ -956,6 +1346,664 @@ export class CourseSessionRunner {
         this.pendingConfirm = null;
         await this._resolveInPage(requestId, { submit: Boolean(shouldSubmit) });
         return true;
+    }
+
+    _emitExamReviewReportUpdate(extraMeta = {}) {
+        const report = buildExamReviewReport(Array.from(this._examReviewMap.values()), {
+            examTitle: extraMeta.examTitle || this.latestExamReport?.examTitle || this.courseName || '在线考试',
+            model: extraMeta.model || this.latestExamReport?.model || this.config.deepseek?.model || '',
+            usedVision: Boolean(extraMeta.usedVision || this.latestExamReport?.usedVision),
+            updatedAt: new Date().toISOString(),
+        });
+        this.latestExamReport = report;
+        this.onExamReviewReport(report);
+        return report;
+    }
+
+    async _downloadExamMaterials(materialLinks = []) {
+        const links = Array.isArray(materialLinks) ? materialLinks.slice(0, 3) : [];
+        if (!links.length) return { materials: [], materialsText: '', hasUnsupportedBinary: false };
+
+        let cookies = [];
+        try {
+            cookies = await this.browser?.getAllCookies?.();
+        } catch { /* ignore */ }
+        if (!Array.isArray(cookies) || !cookies.length) {
+            cookies = loadSavedCookies(this.dataDir);
+        }
+
+        const fetchImpl = this._fetchImpl || fetch;
+        const materials = [];
+        const textBlocks = [];
+        let hasUnsupportedBinary = false;
+
+        for (const link of links) {
+            const url = String(link?.url || '').trim();
+            const fallbackName = String(link?.name || 'material').trim() || 'material';
+            if (!/^https?:\/\//i.test(url)) continue;
+            try {
+                const cookieHeader = runnerCookieHeaderForUrl(cookies, url);
+                const resp = await fetchImpl(url, {
+                    method: 'GET',
+                    headers: {
+                        ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+                        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+                    },
+                    signal: AbortSignal.timeout(20000),
+                });
+                if (!resp.ok) {
+                    materials.push({ name: fallbackName, summary: `下载失败（HTTP ${resp.status}）`, supported: false });
+                    continue;
+                }
+                const disp = String(resp.headers?.get?.('content-disposition') || '');
+                const dispName = disp.match(/filename\*?=(?:UTF-8''|")?([^";\r\n]+)/i)?.[1] || '';
+                let fileName = fallbackName;
+                if (dispName) {
+                    try { fileName = decodeURIComponent(dispName.replace(/"/g, '').trim()); } catch { fileName = dispName.replace(/"/g, '').trim(); }
+                }
+                const arrBuf = await resp.arrayBuffer();
+                if (arrBuf.byteLength > 8 * 1024 * 1024) {
+                    hasUnsupportedBinary = true;
+                    materials.push({ name: fileName, summary: '素材超过 8MB，跳过自动解析', supported: false });
+                    continue;
+                }
+                const buf = Buffer.from(arrBuf);
+                const inspected = inspectMaterialFile(buf, fileName);
+                materials.push({ name: inspected.filename, summary: inspected.summary, supported: inspected.supported });
+                if (inspected.supported && inspected.text) {
+                    textBlocks.push(`【素材文件：${inspected.filename}】\n${inspected.text}`);
+                } else {
+                    hasUnsupportedBinary = true;
+                }
+            } catch (err) {
+                materials.push({ name: fallbackName, summary: `下载异常：${err?.message || err}`, supported: false });
+            }
+        }
+
+        return {
+            materials,
+            materialsText: textBlocks.join('\n\n').slice(0, 12000),
+            hasUnsupportedBinary,
+        };
+    }
+
+    async _generateAndMaterializeAttachment(ctx, { userInstruction = '', forceUpload = false } = {}) {
+        const qInfo = ctx.questionInfo || {};
+        const reqStartedAt = Date.now();
+        const attModel = resolveExamAttachmentModel(this.config.deepseek);
+        this.onLog('info', `第 ${qInfo.questionNo || '?'} 题正在调用 ${attModel} 分析并生成考试附件...`);
+
+        const dsOpts = {
+            model: attModel,
+            courseContext: ctx.courseContext || '',
+            stemImageDataUrls: ctx.stemImageDataUrls || [],
+            userInstruction,
+        };
+        if (this._fetchImpl) dsOpts.fetchImpl = this._fetchImpl;
+
+        const gen = await requestExamAttachmentGeneration({
+            ...qInfo,
+            materialsText: ctx.materialsText || '',
+        }, this.config.deepseek, dsOpts);
+
+        if (gen.usage) {
+            this.onQuizRecord({
+                kind: 'exam',
+                courseName: this.courseName || '考试辅助',
+                chapterTitle: ctx.examTitle || '在线考试',
+                questionCount: 1,
+                score: null,
+                gradeText: `考试附件生成(第${qInfo.questionNo || '?'}题)`,
+                model: gen.model || attModel,
+                usedVision: Boolean(gen.usedVision),
+                promptTokens: Number(gen.usage.prompt_tokens || 0),
+                completionTokens: Number(gen.usage.completion_tokens || 0),
+                totalTokens: Number(gen.usage.total_tokens || 0),
+                elapsedMs: Date.now() - reqStartedAt,
+            });
+        }
+
+        // 双重判定确认：如果带文本框且 AI 判断不需要上传附件（重生成时强制保留附件流程）
+        if (!forceUpload && !gen.requiresUpload && qInfo.hasTextField) {
+            return {
+                requiresUpload: false,
+                companionText: gen.companionText || gen.summary || '',
+                summary: gen.summary || '',
+            };
+        }
+
+        const qDir = join(this._examAttachmentDir, `q${qInfo.questionNo || 'x'}_${Date.now()}`);
+        const renderHtmlToPdf = this.browser?.browserCdp && !this.browser.browserCdp.closed
+            ? (html) => this.browser.renderHtmlOffscreen(html, { mode: 'pdf' })
+            : null;
+        const renderHtmlToPng = this.browser?.browserCdp && !this.browser.browserCdp.closed
+            ? (html, opts) => this.browser.renderHtmlOffscreen(html, { mode: opts?.format || 'png', width: opts?.width || 900, height: opts?.height || 640 })
+            : null;
+
+        if (gen.needsManual) {
+            const attachment = {
+                status: 'manual',
+                format: gen.format || '',
+                fileName: '',
+                filePath: '',
+                auxDxfPath: '',
+                sizeBytes: 0,
+                previewDataUrl: '',
+                previewText: gen.summary || '',
+                summary: gen.summary || '',
+                complexity: gen.complexity || 'high',
+                needsManual: true,
+                manualReason: gen.manualReason || '本题图纸/工程过于复杂，建议人工绘制或制作后手动上传',
+                selfCheckNote: '',
+                odaConverted: false,
+                model: gen.model || attModel,
+                notes: [],
+                materials: ctx.materials || [],
+                userInstruction,
+                companionText: gen.companionText || '',
+            };
+            ctx.spec = gen.spec;
+            ctx.attachment = attachment;
+            return {
+                requiresUpload: true,
+                tier: 'upload_manual',
+                voteSummary: '复杂图纸/素材 · 建议人工上传',
+                companionText: gen.companionText || '',
+                attachment,
+            };
+        }
+
+        let activeGen = gen;
+        let currentSpec = {
+            ...(gen.spec || {}),
+            format: gen.format || gen.spec?.format || 'docx',
+            filename: gen.filename || gen.spec?.filename || '',
+            summary: gen.summary || gen.spec?.summary || '',
+        };
+
+        let mat = await materializeAttachmentSpec(currentSpec, {
+            outDir: qDir,
+            odaConverterPath: this.config.odaConverterPath || '',
+            renderHtmlToPdf,
+            renderHtmlToPng,
+        });
+
+        let selfCheckNote = '';
+        let needsManualAfterCheck = false;
+        let manualReasonAfterCheck = '';
+        const isVisualFormat = ['dxf', 'dwg', 'cad', 'png', 'jpg', 'jpeg', 'image'].includes(mat.format);
+
+        // CAD / 图表 1 轮视觉自检闭环
+        if (isVisualFormat && /^data:image\/(png|jpe?g|webp);base64,/i.test(mat.previewDataUrl || '')) {
+            this.onLog('info', `第 ${qInfo.questionNo || '?'} 题正在对生成的 ${mat.fileName} 执行 1 轮视觉自检...`);
+            const checkOpts = { model: attModel };
+            if (this._fetchImpl) checkOpts.fetchImpl = this._fetchImpl;
+            const check = await requestExamAttachmentVisualCheck({
+                question: qInfo.question,
+                format: mat.format,
+                summary: activeGen.summary,
+                stemImageDataUrls: ctx.stemImageDataUrls || [],
+                previewDataUrl: mat.previewDataUrl,
+            }, this.config.deepseek, checkOpts);
+
+            if (check.usage) {
+                this.onQuizRecord({
+                    kind: 'exam',
+                    courseName: this.courseName || '考试辅助',
+                    chapterTitle: ctx.examTitle || '在线考试',
+                    questionCount: 1,
+                    score: null,
+                    gradeText: `附件视觉自检(第${qInfo.questionNo || '?'}题)`,
+                    model: check.model || attModel,
+                    usedVision: true,
+                    promptTokens: Number(check.usage.prompt_tokens || 0),
+                    completionTokens: Number(check.usage.completion_tokens || 0),
+                    totalTokens: Number(check.usage.total_tokens || 0),
+                    elapsedMs: 0,
+                });
+            }
+
+            if (check.needsManual) {
+                needsManualAfterCheck = true;
+                manualReasonAfterCheck = check.issues || '视觉自检认为本题图形复杂度超出自动绘图边界，建议人工绘制';
+                selfCheckNote = `视觉自检未通过：${manualReasonAfterCheck}`;
+            } else if (!check.pass && check.fixPrompt) {
+                this.onLog('warn', `第 ${qInfo.questionNo || '?'} 题视觉自检发现偏差（${check.issues || '需修正'}），正在自动修正 1 轮...`);
+                try {
+                    const revStartedAt = Date.now();
+                    const revGen = await requestExamAttachmentGeneration({
+                        ...qInfo,
+                        materialsText: ctx.materialsText || '',
+                    }, this.config.deepseek, {
+                        ...dsOpts,
+                        previousSpec: currentSpec,
+                        visualFeedback: `${check.issues || ''}\n修正要求：${check.fixPrompt}`,
+                    });
+                    if (revGen.usage) {
+                        this.onQuizRecord({
+                            kind: 'exam',
+                            courseName: this.courseName || '考试辅助',
+                            chapterTitle: ctx.examTitle || '在线考试',
+                            questionCount: 1,
+                            score: null,
+                            gradeText: `附件视觉修正(第${qInfo.questionNo || '?'}题)`,
+                            model: revGen.model || attModel,
+                            usedVision: Boolean(revGen.usedVision),
+                            promptTokens: Number(revGen.usage.prompt_tokens || 0),
+                            completionTokens: Number(revGen.usage.completion_tokens || 0),
+                            totalTokens: Number(revGen.usage.total_tokens || 0),
+                            elapsedMs: Date.now() - revStartedAt,
+                        });
+                    }
+                    if (!revGen.needsManual && revGen.spec && Object.keys(revGen.spec).length > 0) {
+                        activeGen = revGen;
+                        currentSpec = {
+                            ...revGen.spec,
+                            format: revGen.format || currentSpec.format,
+                            filename: revGen.filename || currentSpec.filename,
+                            summary: revGen.summary || currentSpec.summary,
+                        };
+                        mat = await materializeAttachmentSpec(currentSpec, {
+                            outDir: join(qDir, 'rev1'),
+                            odaConverterPath: this.config.odaConverterPath || '',
+                            renderHtmlToPdf,
+                            renderHtmlToPng,
+                        });
+                        selfCheckNote = `视觉自检发现「${check.issues || '细节偏差'}」，已自动修正 1 轮（请核对预览图）`;
+                    } else if (revGen.needsManual) {
+                        activeGen = revGen;
+                        needsManualAfterCheck = true;
+                        manualReasonAfterCheck = revGen.manualReason || check.issues || '修正后仍建议人工绘制';
+                        selfCheckNote = `视觉自检建议人工处理：${manualReasonAfterCheck}`;
+                    }
+                } catch {
+                    selfCheckNote = `视觉自检提示：${check.issues || '请人工核对预览图'}`;
+                }
+            } else if (!check.skipped) {
+                selfCheckNote = check.issues ? `视觉自检通过：${check.issues}` : '视觉自检通过：图面与题意一致';
+            }
+        }
+
+        const wantDwgMissingOda = (activeGen.format === 'dwg' || /\.dwg$/i.test(activeGen.filename || '')) && !mat.odaConverted && /\.dxf$/i.test(mat.fileName);
+        const tier = (needsManualAfterCheck || wantDwgMissingOda) ? 'upload_manual' : 'upload_pending';
+        const attachment = {
+            status: tier === 'upload_manual' ? 'manual' : 'ready',
+            format: mat.format,
+            fileName: mat.fileName,
+            filePath: mat.filePath,
+            auxDxfPath: mat.auxDxfPath || '',
+            sizeBytes: mat.sizeBytes,
+            previewDataUrl: mat.previewDataUrl,
+            previewText: mat.previewText,
+            summary: activeGen.summary || mat.previewText,
+            complexity: activeGen.complexity || 'medium',
+            needsManual: tier === 'upload_manual',
+            manualReason: manualReasonAfterCheck || (wantDwgMissingOda ? '题目要求 .dwg 但本机未检测到 ODA File Converter，已先生成可预览的 .dxf 图纸（可在设置页安装 ODA 自动转 .dwg 或手动转换后上传）' : ''),
+            selfCheckNote,
+            odaConverted: Boolean(mat.odaConverted),
+            model: activeGen.model || attModel,
+            notes: mat.notes || [],
+            materials: ctx.materials || [],
+            userInstruction,
+            companionText: activeGen.companionText || '',
+        };
+        ctx.spec = currentSpec;
+        ctx.attachment = attachment;
+
+        this.onLog(
+            tier === 'upload_manual' ? 'warn' : 'success',
+            `第 ${qInfo.questionNo || '?'} 题附件已生成：${mat.fileName}（${Math.max(1, Math.round(mat.sizeBytes / 1024))} KB）${tier === 'upload_manual' ? ' · 建议人工核对/转换' : ' · 请在副窗预览确认后上传'}`,
+        );
+
+        return {
+            requiresUpload: true,
+            tier,
+            voteSummary: tier === 'upload_manual' ? '附件需人工核对/转换' : `已生成 ${mat.fileName} · 待确认上传`,
+            companionText: activeGen.companionText || '',
+            attachment,
+        };
+    }
+
+    async _handlePrepareExamAttachment(msg) {
+        const sig = String(msg.signature || '').trim();
+        let stemImageDataUrls = [];
+        const visionMode = this.config.deepseek?.visionQuiz || 'auto';
+        if (
+            visionMode !== 'off' &&
+            (Boolean(msg.hasImage) || visionMode === 'always') &&
+            this.browser?.pageCdp &&
+            !this.browser.pageCdp.closed
+        ) {
+            const shotRes = await this._captureQuizQuestionImages([{ id: 1, hasImage: true }]).catch(() => null);
+            const imgs = shotRes?.images?.get?.(1);
+            if (Array.isArray(imgs) && imgs.length > 0) {
+                stemImageDataUrls = imgs.map((b64) => (String(b64).startsWith('data:') ? b64 : `data:image/png;base64,${b64}`));
+            }
+        }
+
+        const matRes = await this._downloadExamMaterials(msg.materialLinks || []);
+        if (matRes.materials.length > 0) {
+            this.onLog('info', `第 ${msg.questionNo || '?'} 题解析到 ${matRes.materials.length} 个题干素材：${matRes.materials.map((m) => `${m.name}(${m.summary})`).join('；')}`);
+        }
+
+        const ctx = {
+            signature: sig,
+            examTitle: msg.examTitle || this.latestExamReport?.examTitle || '在线考试',
+            courseContext: [
+                this.courseName ? `课程：超星学习通《${this.courseName}》` : '',
+                msg.examTitle ? `当前试卷：${msg.examTitle}` : '',
+            ].filter(Boolean).join('；'),
+            questionInfo: {
+                questionNo: msg.questionNo,
+                type: msg.questionType || msg.kind || '操作题',
+                question: msg.question,
+                hasTextField: Boolean(msg.hasTextField),
+                hasUploadControl: msg.hasUploadControl !== false,
+                acceptExts: msg.acceptExts || [],
+                uploadHints: msg.uploadHints || '',
+            },
+            stemImageDataUrls,
+            materials: matRes.materials,
+            materialsText: matRes.materialsText,
+            hasUnsupportedBinary: matRes.hasUnsupportedBinary,
+            spec: null,
+            attachment: null,
+        };
+        this._examAttachmentState.set(sig, ctx);
+
+        // 若题干唯一素材是无法解析的复杂二进制文件（例如原始 .dwg 模板），直接提示人工处理
+        if (matRes.hasUnsupportedBinary && !matRes.materialsText && matRes.materials.some((m) => /\.(dwg|psd|rar|7z|sldprt)$/i.test(m.name))) {
+            const badList = matRes.materials.filter((m) => !m.supported).map((m) => `${m.name}（${m.summary}）`).join('；');
+            const attachment = {
+                status: 'manual',
+                format: '',
+                fileName: '',
+                filePath: '',
+                auxDxfPath: '',
+                sizeBytes: 0,
+                previewDataUrl: '',
+                previewText: badList,
+                summary: `题干包含复杂二进制模板素材：${badList}`,
+                complexity: 'high',
+                needsManual: true,
+                manualReason: `题干要求基于复杂二进制素材修改（${badList}），无法自动解析，请手动下载修改后上传`,
+                selfCheckNote: '',
+                odaConverted: false,
+                model: '',
+                notes: [],
+                materials: matRes.materials,
+                userInstruction: '',
+                companionText: '',
+            };
+            ctx.attachment = attachment;
+            return {
+                requiresUpload: true,
+                tier: 'upload_manual',
+                voteSummary: '二进制模板素材 · 需人工处理',
+                companionText: '',
+                attachment,
+            };
+        }
+
+        return await this._generateAndMaterializeAttachment(ctx);
+    }
+
+    async regenerateExamAttachment(signature, userInstruction = '') {
+        const sig = String(signature || '').trim();
+        const ctx = this._examAttachmentState.get(sig);
+        if (!ctx) throw new Error('未找到该附件题的生成上下文，请重新进入考场或手动上传');
+        const res = await this._generateAndMaterializeAttachment(ctx, {
+            userInstruction: String(userInstruction || '').trim(),
+            forceUpload: true,
+        });
+        const prev = this._examReviewMap.get(sig);
+        if (prev) {
+            this._examReviewMap.set(sig, {
+                ...prev,
+                tier: res.tier || 'upload_pending',
+                status: res.tier || 'upload_pending',
+                answer: res.attachment?.fileName || prev.answer,
+                voteSummary: res.voteSummary || prev.voteSummary,
+                analysis: res.attachment?.summary || res.attachment?.manualReason || prev.analysis,
+                error: res.tier === 'upload_manual' ? (res.attachment?.manualReason || '') : '',
+                attachment: {
+                    ...(prev.attachment || {}),
+                    ...(res.attachment || {}),
+                },
+            });
+            this._emitExamReviewReportUpdate();
+        }
+        return res;
+    }
+
+    _assertSandboxedAttachmentPath(targetPath) {
+        const root = resolve(this._examAttachmentDir);
+        const resolved = resolve(String(targetPath || '').trim());
+        const normalizedRoot = process.platform === 'win32' ? root.toLowerCase() : root;
+        const normalizedTarget = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+        if (!normalizedTarget.startsWith(normalizedRoot + sep)) {
+            throw new Error('拒绝访问附件沙箱目录以外的文件路径');
+        }
+        return resolved;
+    }
+
+    async setExamAttachmentLocalFile(signature, localFilePath) {
+        const sig = String(signature || '').trim();
+        const prev = this._examReviewMap.get(sig);
+        if (!prev) throw new Error('未找到对应的考试附件题记录');
+        const rawPath = String(localFilePath || '').trim();
+        if (!rawPath) throw new Error('请选择有效的本地文件');
+        const absPath = resolve(rawPath);
+        if (!existsSync(absPath) || !statSync(absPath).isFile()) {
+            throw new Error('选择的本地文件不存在');
+        }
+        const sizeBytes = statSync(absPath).size;
+        if (sizeBytes > 15 * 1024 * 1024) {
+            throw new Error('附件超过 15MB 大小限制');
+        }
+        const rawName = basename(absPath).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim() || 'upload.bin';
+        const destDir = join(this._examAttachmentDir, `local_${Date.now()}`);
+        mkdirSync(destDir, { recursive: true });
+        const sandboxPath = join(destDir, rawName);
+        copyFileSync(absPath, sandboxPath);
+
+        const ext = extname(rawName).toLowerCase().replace(/^\./, '');
+        let previewDataUrl = '';
+        if (['png', 'jpg', 'jpeg', 'webp', 'svg'].includes(ext) && sizeBytes <= 4 * 1024 * 1024) {
+            const mime = ext === 'svg' ? 'image/svg+xml' : (ext === 'jpg' ? 'image/jpeg' : `image/${ext}`);
+            previewDataUrl = `data:${mime};base64,${readFileSync(sandboxPath).toString('base64')}`;
+        }
+        const nextAtt = {
+            ...(prev.attachment || {}),
+            status: 'ready',
+            format: ext,
+            fileName: rawName,
+            filePath: sandboxPath,
+            sizeBytes,
+            previewDataUrl,
+            needsManual: false,
+            manualReason: '',
+            notes: [`已切换为本机自选文件：${rawName}`],
+        };
+        const ctx = this._examAttachmentState.get(sig);
+        if (ctx) ctx.attachment = nextAtt;
+        this._examReviewMap.set(sig, {
+            ...prev,
+            tier: 'upload_pending',
+            status: 'upload_pending',
+            answer: rawName,
+            voteSummary: `已选本地文件 ${rawName} · 待上传`,
+            error: '',
+            attachment: nextAtt,
+        });
+        this._emitExamReviewReportUpdate();
+        this.onLog('info', `第 ${prev.questionNo} 题已切换为本地文件：${rawName}`);
+        return nextAtt;
+    }
+
+    async setExamAttachmentBytes(signature, fileName, contentBase64) {
+        const sig = String(signature || '').trim();
+        const prev = this._examReviewMap.get(sig);
+        if (!prev) throw new Error('未找到对应的考试附件题记录');
+        const b64 = String(contentBase64 || '').replace(/^data:[^;]+;base64,/i, '').trim();
+        if (!b64) throw new Error('上传的文件内容为空');
+        const buf = Buffer.from(b64, 'base64');
+        if (!buf.length) throw new Error('上传的文件内容无效');
+        if (buf.length > 15 * 1024 * 1024) {
+            throw new Error('附件超过 15MB 大小限制');
+        }
+        const safeName = basename(String(fileName || 'upload.bin')).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim() || 'upload.bin';
+        const destDir = join(this._examAttachmentDir, `remote_${Date.now()}`);
+        mkdirSync(destDir, { recursive: true });
+        const sandboxPath = join(destDir, safeName);
+        writeFileSync(sandboxPath, buf);
+
+        const ext = extname(safeName).toLowerCase().replace(/^\./, '');
+        let previewDataUrl = '';
+        if (['png', 'jpg', 'jpeg', 'webp', 'svg'].includes(ext) && buf.length <= 4 * 1024 * 1024) {
+            const mime = ext === 'svg' ? 'image/svg+xml' : (ext === 'jpg' ? 'image/jpeg' : `image/${ext}`);
+            previewDataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+        }
+        const nextAtt = {
+            ...(prev.attachment || {}),
+            status: 'ready',
+            format: ext,
+            fileName: safeName,
+            filePath: sandboxPath,
+            sizeBytes: buf.length,
+            previewDataUrl,
+            needsManual: false,
+            manualReason: '',
+            notes: [`已上传替换文件：${safeName}`],
+        };
+        const ctx = this._examAttachmentState.get(sig);
+        if (ctx) ctx.attachment = nextAtt;
+        this._examReviewMap.set(sig, {
+            ...prev,
+            tier: 'upload_pending',
+            status: 'upload_pending',
+            answer: safeName,
+            voteSummary: `已替换文件 ${safeName} · 待上传`,
+            error: '',
+            attachment: nextAtt,
+        });
+        this._emitExamReviewReportUpdate();
+        this.onLog('info', `第 ${prev.questionNo} 题已接收替换文件：${safeName}`);
+        return nextAtt;
+    }
+
+    async uploadExamAttachmentToPage(signature) {
+        const sig = String(signature || '').trim();
+        const prev = this._examReviewMap.get(sig);
+        if (!prev) throw new Error('未找到对应的考试附件题记录');
+        const rawTarget = String(prev.attachment?.filePath || '').trim();
+        if (!rawTarget) {
+            throw new Error('当前题目没有可上传的本地文件，请先重新生成或选择本地文件');
+        }
+        const targetPath = this._assertSandboxedAttachmentPath(rawTarget);
+        if (!existsSync(targetPath) || !statSync(targetPath).isFile()) {
+            throw new Error('当前题目没有可上传的本地文件，请先重新生成或选择本地文件');
+        }
+        if (!this.browser?.pageCdp || this.browser.pageCdp.closed) {
+            throw new Error('考场浏览器未连接，无法自动上传');
+        }
+        await this.browser.bringPrimaryTabToFront().catch(() => {});
+        const sigLit = JSON.stringify(sig);
+        const upRes = await this.browser.uploadFilesToExamQuestion([targetPath], {
+            inputExpr: `window.__xxtDesktopAgent && window.__xxtDesktopAgent._findExamAttachmentFileInput(${sigLit})`,
+            triggerClickExpr: `Boolean(window.__xxtDesktopAgent && window.__xxtDesktopAgent._clickExamAttachmentTrigger(${sigLit}))`,
+        });
+        await delayMs(700);
+        const detected = await this.browser.pageCdp.evaluate(
+            `(window.__xxtDesktopAgent && window.__xxtDesktopAgent._detectExamAttachmentUploaded(${sigLit})) || []`,
+            { timeoutMs: 4000 },
+        ).catch(() => []);
+        await this.browser.pageCdp.evaluate(
+            `window.__xxtDesktopAgent && window.__xxtDesktopAgent._markExamAttachmentAutoUploaded && window.__xxtDesktopAgent._markExamAttachmentAutoUploaded(${sigLit})`,
+            { timeoutMs: 3000 },
+        ).catch(() => {});
+        const fileName = basename(targetPath);
+        const uploadedAt = new Date().toISOString();
+        const nextAtt = {
+            ...(prev.attachment || {}),
+            status: 'uploaded',
+            fileName,
+            filePath: targetPath,
+            needsManual: false,
+            uploadedAt,
+        };
+        const ctx = this._examAttachmentState.get(sig);
+        if (ctx) ctx.attachment = nextAtt;
+        this._examReviewMap.set(sig, {
+            ...prev,
+            tier: 'upload_done',
+            status: 'upload_done',
+            answer: `已上传：${fileName}`,
+            voteSummary: upRes.method === 'file-chooser' ? '已通过选择器自动上传' : '已自动写入考场附件',
+            error: '',
+            attachment: nextAtt,
+        });
+        this._emitExamReviewReportUpdate();
+        this.onLog('success', `第 ${prev.questionNo} 题附件已自动上传至考场：${fileName}${Array.isArray(detected) && detected.length ? `（页面已显示 ${detected.length} 个附件）` : ''}`);
+        return { ok: true, fileName, method: upRes.method, detected };
+    }
+
+    async markExamAttachmentUploaded(signature) {
+        const sig = String(signature || '').trim();
+        const prev = this._examReviewMap.get(sig);
+        if (!prev) throw new Error('未找到对应的考试附件题记录');
+        const nextAtt = {
+            ...(prev.attachment || {}),
+            status: 'uploaded',
+            needsManual: false,
+            uploadedAt: new Date().toISOString(),
+        };
+        const ctx = this._examAttachmentState.get(sig);
+        if (ctx) ctx.attachment = nextAtt;
+        this._examReviewMap.set(sig, {
+            ...prev,
+            tier: 'upload_done',
+            status: 'upload_done',
+            answer: prev.attachment?.fileName ? `已确认上传：${prev.attachment.fileName}` : '已人工确认上传',
+            voteSummary: '已人工确认上传',
+            error: '',
+            attachment: nextAtt,
+        });
+        this._emitExamReviewReportUpdate();
+        if (this.browser?.pageCdp && !this.browser.pageCdp.closed) {
+            await this.browser.pageCdp.evaluate(
+                `window.__xxtDesktopAgent && window.__xxtDesktopAgent._markExamAttachmentAutoUploaded && window.__xxtDesktopAgent._markExamAttachmentAutoUploaded(${JSON.stringify(sig)})`,
+                { timeoutMs: 3000 },
+            ).catch(() => {});
+        }
+        this.onLog('success', `第 ${prev.questionNo} 题已人工标记为「附件已上传」`);
+        return { ok: true };
+    }
+
+    async resumeExamAutoSubmit() {
+        if (!this.browser?.pageCdp || this.browser.pageCdp.closed) {
+            throw new Error('考场浏览器未连接');
+        }
+        const counts = this.latestExamReport?.counts || {};
+        const uploadUnfinished = Number(counts.uploadUnfinished || ((counts.upload_manual || 0) + (counts.upload_pending || 0)));
+        if (uploadUnfinished > 0) {
+            throw new Error(`仍有 ${uploadUnfinished} 道附件题尚未确认上传，请先全部上传后再继续交卷`);
+        }
+        this._examAutoSubmittingNow = true;
+        try {
+            const res = await this.browser.pageCdp.evaluate(
+                'window.__xxtDesktopAgent ? window.__xxtDesktopAgent._resumeExamAutoSubmitNow() : { submitted: false, reason: "页面控制器未就绪" }',
+                { awaitPromise: true, timeoutMs: 35000 },
+            );
+            if (!res?.submitted) {
+                this._examAutoSubmittingNow = false;
+                throw new Error(res?.reason || '未能自动提交考卷，请在考场窗口手动点击交卷');
+            }
+            return res;
+        } catch (err) {
+            this._examAutoSubmittingNow = false;
+            throw err;
+        }
     }
 
     async _startLiveReplay(msg) {
@@ -982,6 +2030,7 @@ export class CourseSessionRunner {
             videoStartedAt: 0,
             loggedPlaying: false,
             manualPaused: false,
+            navigating: true,
             finishing: false,
             lastPollAt: Date.now(),
             lastLogAt: Date.now(),
@@ -1017,9 +2066,13 @@ export class CourseSessionRunner {
             await this.browser.bringPrimaryTabToFront().catch(() => {});
             await this.browser.navigate(task.liveUrl, 25000);
         } catch (err) {
+            task.navigating = false;
             if (this.liveReplay !== task) return;
             this.onLog('warn', `打开直播回放页失败：${err.message}，正在返回课程页...`);
             await this._finishLiveReplay(false, '', true);
+            return;
+        } finally {
+            task.navigating = false;
         }
     }
 
@@ -1123,16 +2176,17 @@ export class CourseSessionRunner {
                     const html = await resp.text();
                     const idx = html.indexOf('mArg = {');
                     if (idx >= 0 && task.jobid) {
-                        const snippet = html.slice(idx, idx + 12000);
-                        const jobPos = snippet.indexOf(task.jobid);
-                        if (jobPos >= 0) {
-                            const win = snippet.slice(Math.max(0, jobPos - 400), jobPos + 600);
-                            if (/"isPassed"\s*:\s*true/.test(win) || !/"job"\s*:\s*true/.test(win)) {
-                                passed = true;
-                                if (percentValue < task.targetPercent) {
-                                    percentValue = task.targetPercent;
-                                    task.currentPercent = percentValue;
-                                }
+                        const mArgObj = extractBalancedJsonObject(html, idx);
+                        const attachments = Array.isArray(mArgObj?.attachments) ? mArgObj.attachments : [];
+                        const targetJobId = String(task.jobid);
+                        const matchedAtt = attachments.find(
+                            (att) => String(att?.jobid || '') === targetJobId || String(att?.property?._jobid || '') === targetJobId,
+                        );
+                        if (matchedAtt && (Boolean(matchedAtt.isPassed) || !matchedAtt.job)) {
+                            passed = true;
+                            if (percentValue < task.targetPercent) {
+                                percentValue = task.targetPercent;
+                                task.currentPercent = percentValue;
                             }
                         }
                     }
@@ -1147,7 +2201,7 @@ export class CourseSessionRunner {
 
     async _tickLiveReplay() {
         const task = this.liveReplay;
-        if (!task || task.finishing || !this.running || this.stopping || !this.browser || this.browser.exited) return;
+        if (!task || task.navigating || task.finishing || !this.running || this.stopping || !this.browser || this.browser.exited) return;
 
         const currentUrl = await this.browser.getCurrentUrl().catch(() => '');
         if (/passport2\.chaoxing\.com\/login/i.test(currentUrl)) {
@@ -1406,7 +2460,6 @@ export class CourseSessionRunner {
         const task = this.liveReplay;
         if (!task || task.finishing) return;
         task.finishing = true;
-        this.liveReplay = null;
         if (logMessage) {
             this.onLog(pauseOnReturn ? 'warn' : 'success', logMessage);
         }
@@ -1417,10 +2470,17 @@ export class CourseSessionRunner {
         if (pauseOnReturn && task.studyUrl) {
             this._failedLiveUrls.add(task.studyUrl);
         }
-        if (!this.running || this.stopping || !this.browser || this.browser.exited) return;
+        if (!this.running || this.stopping || !this.browser || this.browser.exited) {
+            if (this.liveReplay === task) this.liveReplay = null;
+            return;
+        }
         try {
             if (task.studyUrl) {
                 await this.browser.navigate(task.studyUrl, 25000);
+                this._cdpUnresponsiveCount = 0;
+                this._lastHostActivityAt = Date.now();
+                this._silentReinjectedAt = 0;
+                if (this.liveReplay === task) this.liveReplay = null;
                 this.lastInjectedUrl = '';
                 this.lastInjectedAt = 0;
                 await this._bindPageEvents();
@@ -1447,6 +2507,12 @@ export class CourseSessionRunner {
             }
         } catch (err) {
             this.onLog('error', `返回课程页失败：${err.message}`);
+        } finally {
+            if (this.liveReplay === task) {
+                this._lastHostActivityAt = Date.now();
+                this._silentReinjectedAt = 0;
+                this.liveReplay = null;
+            }
         }
     }
 
@@ -1480,10 +2546,22 @@ export class CourseSessionRunner {
     async rerun() {
         this._failedLiveUrls.clear();
         if (this.liveReplay && this.browser && !this.browser.exited) {
-            this.liveReplay.stallTicks = 0;
-            this.liveReplay.notRecordingTicks = 0;
+            const task = this.liveReplay;
+            if (task.finishing || task.navigating) return;
+            task.navigating = true;
+            task.startedAt = Date.now();
+            task.stallTicks = 0;
+            task.errorTicks = 0;
+            task.reloads = 0;
+            task.recoveryAttempts = 0;
+            task.lastCurrentTime = -1;
+            task.notRecordingTicks = 0;
             this.onLog('info', '正在重新加载当前直播回放页面...');
-            await this.browser.navigate(this.liveReplay.liveUrl, 25000).catch(() => {});
+            try {
+                await this.browser.navigate(task.liveUrl, 25000).catch(() => {});
+            } finally {
+                task.navigating = false;
+            }
             return;
         }
         if (this.config.mode !== 'exam' && this.browser?.pageCdp && !this.browser.pageCdp.closed) {
@@ -1653,6 +2731,8 @@ export class CourseSessionRunner {
         this._examReviewMap.clear();
         this._seenExamTabIds.clear();
         this._examLoginNoticeShown = false;
+        this._examSubmitted = false;
+        this._examAutoSubmittingNow = false;
         this.latestExamReport = null;
         if (this.watchdogTimer) {
             clearInterval(this.watchdogTimer);
@@ -1662,19 +2742,22 @@ export class CourseSessionRunner {
             try { fn(); } catch { /* ignore */ }
         }
         this._cdpCleanup = [];
-        if (this.browser) {
+        const browser = this.browser;
+        if (browser) {
             try {
-                await Promise.race([this._syncCookiesIfNeeded(true), delayMs(4000)]).catch(() => {});
-                if (this.browser.pageCdp && !this.browser.pageCdp.closed) {
-                    await this.browser.pageCdp.evaluate(
+                await raceWithTimeout(this._syncCookiesIfNeeded(true), 4000).catch(() => {});
+                if (browser.pageCdp && !browser.pageCdp.closed) {
+                    await browser.pageCdp.evaluate(
                         'window.__xxtDesktopAgent && window.__xxtDesktopAgent.destroy()',
                         { timeoutMs: 2500 },
                     ).catch(() => {});
                     await delayMs(150);
                 }
             } finally {
-                await this.browser.close();
-                this.browser = null;
+                if (this.browser === browser) {
+                    this.browser = null;
+                }
+                await browser.close().catch(() => {});
             }
         }
     }

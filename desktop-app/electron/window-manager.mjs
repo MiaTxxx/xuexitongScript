@@ -59,11 +59,12 @@ export class WindowManager {
     this.store = store;
     this.onCloseToTrayHint = onCloseToTrayHint;
     this.mainWindow = null;
+    this.miniRestore = null;
     this.examWindow = null;
     this.quitting = false;
     this._onNativeThemeUpdated = () => {
       if (this.store.getShellPrefs().theme === 'system') {
-        const bg = nativeTheme.shouldUseDarkColors ? '#202020' : '#F3F3F3';
+        const bg = nativeTheme.shouldUseDarkColors ? '#0B1120' : '#EAF2FB';
         for (const win of [this.mainWindow, this.examWindow]) {
           if (win && !win.isDestroyed()) {
             try { win.setBackgroundColor(bg); } catch { /* ignore */ }
@@ -91,7 +92,7 @@ export class WindowManager {
   applyTheme(themeMode) {
     nativeTheme.themeSource = ['light', 'dark', 'system'].includes(themeMode) ? themeMode : 'light';
     const isDark = nativeTheme.shouldUseDarkColors;
-    const bg = isDark ? '#202020' : '#F3F3F3';
+    const bg = isDark ? '#0B1120' : '#EAF2FB';
     for (const win of [this.mainWindow, this.examWindow]) {
       if (win && !win.isDestroyed()) {
         try { win.setBackgroundColor(bg); } catch { /* ignore */ }
@@ -116,7 +117,7 @@ export class WindowManager {
       frame: false,
       titleBarStyle: 'hidden',
       show: false,
-      backgroundColor: isDark ? '#202020' : '#F3F3F3',
+      backgroundColor: isDark ? '#0B1120' : '#EAF2FB',
       icon: resolveIconPath('icon.ico'),
       title: '学习通桌面端',
       webPreferences: {
@@ -133,16 +134,26 @@ export class WindowManager {
 
     let saveTimer = null;
     const scheduleSave = () => {
-      if (win.isDestroyed() || win.isMaximized() || win.isMinimized()) return;
+      if (this.miniRestore || win.isDestroyed() || win.isMaximized() || win.isMinimized()) return;
       clearTimeout(saveTimer);
       saveTimer = setTimeout(() => {
-        if (!win.isDestroyed() && !win.isMaximized() && !win.isMinimized()) {
+        if (!this.miniRestore && !win.isDestroyed() && !win.isMaximized() && !win.isMinimized()) {
           this.store.setWindowBounds('main', win.getBounds());
         }
       }, 300);
     };
     win.on('resize', scheduleSave);
     win.on('move', scheduleSave);
+    win.on('moved', () => {
+      if (!this.miniRestore || win.isDestroyed()) return;
+      const b = win.getBounds();
+      const area = screen.getDisplayMatching(b).workArea;
+      const snap = (value, min, max) => Math.abs(value - min) < 14 ? min : Math.abs(value - max) < 14 ? max : value;
+      const x = snap(b.x, area.x, area.x + area.width - b.width);
+      const y = snap(b.y, area.y, area.y + area.height - b.height);
+      if (x !== b.x || y !== b.y) win.setPosition(x, y);
+    });
+    win.webContents.on('did-start-loading', () => this.setMini(false));
     win.on('maximize', () => this.sendTo(win, 'window:maximized', true));
     win.on('unmaximize', () => this.sendTo(win, 'window:maximized', false));
 
@@ -162,10 +173,14 @@ export class WindowManager {
             this.onCloseToTrayHint();
           }
         }
+      } else {
+        this.closeExamCompanion();
       }
     });
 
     win.on('closed', () => {
+      clearTimeout(saveTimer);
+      this.miniRestore = null;
       if (this.mainWindow === win) this.mainWindow = null;
     });
 
@@ -173,15 +188,51 @@ export class WindowManager {
     return win;
   }
 
+  setMini(enabled, opacity) {
+    const win = this.mainWindow;
+    if (!win || win.isDestroyed()) return false;
+    if (enabled && !this.miniRestore) {
+      const bounds = win.getNormalBounds();
+      const area = screen.getDisplayMatching(win.getBounds()).workArea;
+      this.miniRestore = { bounds, maximized: win.isMaximized() };
+      if (win.isMaximized()) win.unmaximize();
+      win.setMinimumSize(340, 210);
+      win.setBounds({ x: area.x + area.width - 376, y: area.y + 24, width: 352, height: 224 });
+      win.setResizable(false);
+      win.setMaximizable(false);
+      win.setAlwaysOnTop(true, 'floating');
+    } else if (!enabled && this.miniRestore) {
+      const { bounds, maximized } = this.miniRestore;
+      this.miniRestore = null;
+      win.setOpacity(1);
+      win.setAlwaysOnTop(false);
+      win.setResizable(true);
+      win.setMaximizable(true);
+      win.setMinimumSize(960, 640);
+      win.setBounds(bounds);
+      if (maximized) win.maximize();
+      this.sendTo(win, 'window:miniClosed');
+    }
+    if (enabled && Number.isFinite(opacity)) win.setOpacity(Math.max(0.6, Math.min(1, opacity)));
+    return Boolean(this.miniRestore);
+  }
+
   showMainWindow(navigateTab = '') {
     const win = this.mainWindow && !this.mainWindow.isDestroyed()
       ? this.mainWindow
       : this.createMainWindow();
     if (win.isMinimized()) win.restore();
+    this.setMini(false);
     win.show();
     win.focus();
     if (navigateTab) {
-      this.sendTo(win, 'window:navigate', navigateTab);
+      if (win.webContents.isLoading()) {
+        win.webContents.once('did-finish-load', () => {
+          this.sendTo(win, 'window:navigate', navigateTab);
+        });
+      } else {
+        this.sendTo(win, 'window:navigate', navigateTab);
+      }
     }
     return win;
   }
@@ -222,7 +273,7 @@ export class WindowManager {
       alwaysOnTop: prefs.examCompanionAlwaysOnTop !== false,
       skipTaskbar: false,
       show: false,
-      backgroundColor: isDark ? '#202020' : '#F3F3F3',
+      backgroundColor: isDark ? '#0B1120' : '#EAF2FB',
       icon: resolveIconPath('icon.ico'),
       title: '考试辅助核对卡 · 学习通桌面端',
       webPreferences: {

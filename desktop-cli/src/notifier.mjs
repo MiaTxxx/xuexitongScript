@@ -154,11 +154,15 @@ export async function sendNotification(notifyConfig, eventObj = {}, options = {}
     const cooldownMs = Number.isFinite(options.cooldownMs) ? options.cooldownMs : 60000;
     const dedupKey = `${eventObj.userId || 'global'}:${eventKey}:${eventObj.dedupTag || ''}`;
     const now = Date.now();
-    if (!force && cooldownMs > 0 && eventKey !== 'courseCompleted' && eventKey !== 'queueDispatched') {
-        const lastAt = notifyCooldownMap.get(dedupKey) || 0;
+    const shouldCooldown = !force && cooldownMs > 0 && eventKey !== 'courseCompleted' && eventKey !== 'queueDispatched';
+    const prevCooldownAt = notifyCooldownMap.get(dedupKey);
+    if (shouldCooldown) {
+        const lastAt = prevCooldownAt || 0;
         if (now - lastAt < cooldownMs) {
             return { sent: false, skipped: 'cooldown' };
         }
+        // 在发起请求前先占位冷却，避免并发告警穿透冷却窗造成重复推送
+        notifyCooldownMap.set(dedupKey, now);
     }
 
     const reqSpec = buildNotifyRequest(provider, target, {
@@ -166,47 +170,58 @@ export async function sendNotification(notifyConfig, eventObj = {}, options = {}
         panelUrl: eventObj.panelUrl || cfg.panelUrl || '',
     });
 
-    const resp = await fetchImpl(reqSpec.url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json; charset=utf-8' },
-        body: JSON.stringify(reqSpec.body),
-        signal: AbortSignal.timeout(10000),
-    });
-    const text = await resp.text().catch(() => '');
-    if (!resp.ok) {
-        throw new Error(`推送接口返回 HTTP ${resp.status}${text ? `：${text.slice(0, 120)}` : ''}`);
-    }
-    // 校验主流平台 JSON 业务码（PushPlus/Bark code=200、Server酱/飞书 code=0、钉钉/企微 errcode=0）
     try {
-        const json = JSON.parse(text);
-        if (provider === 'pushplus' && json && typeof json.code === 'number' && json.code !== 200) {
-            throw new Error(`PushPlus 返回错误（code=${json.code}）：${json.msg || ''}`);
+        const resp = await fetchImpl(reqSpec.url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json; charset=utf-8' },
+            body: JSON.stringify(reqSpec.body),
+            signal: AbortSignal.timeout(10000),
+        });
+        const text = await resp.text().catch(() => '');
+        if (!resp.ok) {
+            throw new Error(`推送接口返回 HTTP ${resp.status}${text ? `：${text.slice(0, 120)}` : ''}`);
         }
-        if (provider === 'serverchan' && json && typeof json.code === 'number' && json.code !== 0) {
-            throw new Error(`Server酱返回错误（code=${json.code}）：${json.message || json.info || ''}`);
+        // 校验主流平台 JSON 业务码（PushPlus/Bark code=200、Server酱/飞书 code=0|StatusCode=0、钉钉/企微 errcode=0）
+        try {
+            const json = JSON.parse(text);
+            if (provider === 'pushplus' && json && typeof json.code === 'number' && json.code !== 200) {
+                throw new Error(`PushPlus 返回错误（code=${json.code}）：${json.msg || ''}`);
+            }
+            if (provider === 'serverchan' && json && typeof json.code === 'number' && json.code !== 0) {
+                throw new Error(`Server酱返回错误（code=${json.code}）：${json.message || json.info || ''}`);
+            }
+            if (provider === 'bark' && json && typeof json.code === 'number' && json.code !== 200) {
+                throw new Error(`Bark 返回错误（code=${json.code}）：${json.message || ''}`);
+            }
+            if ((provider === 'dingtalk' || provider === 'wecom') && json && typeof json.errcode === 'number' && json.errcode !== 0) {
+                throw new Error(`机器人返回错误（errcode=${json.errcode}）：${json.errmsg || ''}`);
+            }
+            if (provider === 'feishu' && json && typeof json.code === 'number' && json.code !== 0) {
+                throw new Error(`飞书返回错误（code=${json.code}）：${json.msg || ''}`);
+            }
+            if (provider === 'feishu' && json && typeof json.StatusCode === 'number' && json.StatusCode !== 0) {
+                throw new Error(`飞书返回错误（StatusCode=${json.StatusCode}）：${json.StatusMessage || ''}`);
+            }
+        } catch (parseOrBizErr) {
+            if (parseOrBizErr instanceof Error && /返回错误/.test(parseOrBizErr.message)) {
+                throw parseOrBizErr;
+            }
         }
-        if (provider === 'bark' && json && typeof json.code === 'number' && json.code !== 200) {
-            throw new Error(`Bark 返回错误（code=${json.code}）：${json.message || ''}`);
-        }
-        if ((provider === 'dingtalk' || provider === 'wecom') && json && typeof json.errcode === 'number' && json.errcode !== 0) {
-            throw new Error(`机器人返回错误（errcode=${json.errcode}）：${json.errmsg || ''}`);
-        }
-        if (provider === 'feishu' && json && typeof json.code === 'number' && json.code !== 0) {
-            throw new Error(`飞书返回错误（code=${json.code}）：${json.msg || ''}`);
-        }
-    } catch (parseOrBizErr) {
-        if (parseOrBizErr instanceof Error && /返回错误/.test(parseOrBizErr.message)) {
-            throw parseOrBizErr;
-        }
-    }
 
-    notifyCooldownMap.set(dedupKey, now);
-    if (notifyCooldownMap.size > 200) {
-        for (const [k, ts] of notifyCooldownMap.entries()) {
-            if (now - ts > 600000) notifyCooldownMap.delete(k);
+        notifyCooldownMap.set(dedupKey, now);
+        if (notifyCooldownMap.size > 200) {
+            for (const [k, ts] of notifyCooldownMap.entries()) {
+                if (now - ts > 600000) notifyCooldownMap.delete(k);
+            }
         }
+        return { sent: true, provider, status: resp.status };
+    } catch (err) {
+        if (shouldCooldown) {
+            if (prevCooldownAt === undefined) notifyCooldownMap.delete(dedupKey);
+            else notifyCooldownMap.set(dedupKey, prevCooldownAt);
+        }
+        throw err;
     }
-    return { sent: true, provider, status: resp.status };
 }
 
 export async function testNotification(notifyConfig, options = {}) {

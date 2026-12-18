@@ -54,15 +54,33 @@ export function createApiClient(profileId: string, actAs = '') {
         chapters: ChapterItem[];
         courseProgress?: CourseProgressInfo | null;
       }>('POST', '/api/chapters', { courseUrl, courseName }),
+    fetchExams: (courseUrl: string, courseName = '') =>
+      req<{
+        courseUrl: string;
+        courseTitle: string;
+        exams: Array<{
+          title: string;
+          status: string;
+          condition?: string;
+          deadline?: string;
+          scoreText?: string;
+          examUrl?: string;
+        }>;
+      }>('POST', '/api/exams', { courseUrl, courseName }),
 
     startSession: (payload: {
       courseUrl?: string;
       studyUrl?: string;
       examUrl?: string;
+      examTitle?: string;
+      autoEnterExam?: boolean;
       courseName?: string;
       chapterTitle?: string;
       chapterIndex?: number;
       mode?: 'full' | 'v3' | 'exam';
+      examAutoNext?: boolean;
+      examAutoSubmit?: boolean;
+      examSubmitRequireNoError?: boolean;
     }) => req<{ ok: boolean }>('POST', '/api/session/start', payload),
     stopSession: () => req<{ ok: boolean }>('POST', '/api/session/stop'),
     controlSession: (payload: {
@@ -101,6 +119,26 @@ export function createApiClient(profileId: string, actAs = '') {
     getConfig: () => req<SafeConfigView>('GET', '/api/config'),
     saveConfig: (payload: Record<string, unknown>) => req<SafeConfigView>('POST', '/api/config', payload),
     testDeepSeek: () => req<{ ok: boolean; model?: string; reply?: string; latencyMs?: number }>('POST', '/api/deepseek/test'),
+
+    getOdaStatus: (path?: string) =>
+      req<{ found: boolean; detectedPath: string; configuredPath: string; downloadUrl: string }>(
+        'GET',
+        path !== undefined ? `/api/exam/oda-status?path=${encodeURIComponent(path)}` : '/api/exam/oda-status',
+      ),
+    regenerateExamAttachment: (signature: string, instruction = '') =>
+      req<{ ok: boolean }>('POST', '/api/exam/attachment/regenerate', { signature, instruction }),
+    replaceExamAttachmentFile: (signature: string, payload: string | { filePath?: string; fileName?: string; contentBase64?: string }) =>
+      req<{ ok: boolean }>(
+        'POST',
+        '/api/exam/attachment/replace-file',
+        typeof payload === 'string' ? { signature, filePath: payload } : { signature, ...payload },
+      ),
+    uploadExamAttachment: (signature: string) =>
+      req<{ ok: boolean; fileName?: string; method?: string }>('POST', '/api/exam/attachment/upload', { signature }),
+    markExamAttachmentUploaded: (signature: string) =>
+      req<{ ok: boolean }>('POST', '/api/exam/attachment/mark-uploaded', { signature }),
+    resumeExamAutoSubmit: () =>
+      req<{ ok: boolean; submitted?: boolean }>('POST', '/api/exam/resume-submit'),
 
     getAdminUsers: () => req<{ users: AdminUserRow[]; queue: QueueSummary }>('GET', '/api/admin/users'),
     createAdminUser: (payload: { id: string; displayName?: string; password?: string }) =>

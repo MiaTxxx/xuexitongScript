@@ -1,5 +1,5 @@
 import { randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import sea from 'node:sea';
@@ -22,8 +22,15 @@ export const DEFAULT_CONFIG = {
         visionQuiz: 'auto', // 'auto' | 'always' | 'off'
         quizAccuracyMode: 'high', // 'high' | 'standard'
         examReview: true, // 考试辅助：首轮填写后再由大模型逐题独立复审
+        examDoubtReviewModels: ['glm-5.3-flash', 'minimax-m4'], // 仅存疑题串联复核模型列表
+        examDoubtIncludeSubjective: true, // 简答/论述等主观题是否也纳入存疑模型复核
+        examAutoNext: true, // 考试辅助：当前页确认回填后自动点击「下一题 / 下一页」
+        examAutoSubmit: true, // 考试辅助：全部题目审核回填达标后自动交卷
+        examSubmitRequireNoError: true, // 自动交卷守门：仅在无异常未填题(error=0)时自动交卷
+        examAttachmentModel: '', // 可选：附件/CAD/代码/文档生成专用模型（留空自动复用最强已配模型）
     },
     browserPath: '',
+    odaConverterPath: '', // 可选：本机 ODA File Converter 路径（留空自动探测，用于 .dxf -> .dwg）
     lastCourseUrl: '',
     lastCourseName: '',
     server: {
@@ -145,13 +152,35 @@ export function loadSavedCookies(baseDir = '') {
     }
 }
 
+function writeJsonAtomic(filePath, data) {
+    mkdirSync(dirname(filePath), { recursive: true });
+    const content = `${JSON.stringify(data, null, 2)}\n`;
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(tmpPath, content, 'utf8');
+    try {
+        renameSync(tmpPath, filePath);
+    } catch {
+        writeFileSync(filePath, content, 'utf8');
+        try { rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    }
+}
+
+function backupCorruptFile(filePath) {
+    try {
+        if (existsSync(filePath)) {
+            copyFileSync(filePath, `${filePath}.corrupt.${Date.now()}`);
+        }
+    } catch {
+        // ignore backup failure
+    }
+}
+
 export function saveCookies(cookies, baseDir = '') {
     const cookiesPath = getCookiesPath(baseDir);
-    mkdirSync(dirname(cookiesPath), { recursive: true });
     const filtered = (Array.isArray(cookies) ? cookies : []).filter((c) =>
-        c && c.name && /chaoxing\.com$/i.test(String(c.domain || '')),
+        c && c.name && /(^|\.)chaoxing\.com$/i.test(String(c.domain || '')),
     );
-    writeFileSync(cookiesPath, `${JSON.stringify(filtered, null, 2)}\n`, 'utf8');
+    writeJsonAtomic(cookiesPath, filtered);
     return filtered;
 }
 
@@ -203,7 +232,7 @@ export function saveUserPrefs(userId, prefs) {
         lastCourseUrl: typeof prefs?.lastCourseUrl === 'string' ? prefs.lastCourseUrl : '',
         lastCourseName: typeof prefs?.lastCourseName === 'string' ? prefs.lastCourseName : '',
     };
-    writeFileSync(prefsPath, `${JSON.stringify(normalized, null, 2)}\n`, 'utf8');
+    writeJsonAtomic(prefsPath, normalized);
     return normalized;
 }
 
@@ -219,6 +248,7 @@ function mergeConfig(raw) {
         fullModePlaybackRate: clampSpeed(parsed.fullModePlaybackRate, DEFAULT_CONFIG.fullModePlaybackRate),
         autoAdvanceNoVideo: Boolean(parsed.autoAdvanceNoVideo),
         browserPath: typeof parsed.browserPath === 'string' ? parsed.browserPath : '',
+        odaConverterPath: typeof parsed.odaConverterPath === 'string' ? parsed.odaConverterPath.trim() : '',
         lastCourseUrl: typeof parsed.lastCourseUrl === 'string' ? parsed.lastCourseUrl : '',
         lastCourseName: typeof parsed.lastCourseName === 'string' ? parsed.lastCourseName : '',
         deepseek: {
@@ -237,6 +267,16 @@ function mergeConfig(raw) {
             visionQuiz: ['auto', 'always', 'off'].includes(deepseek.visionQuiz) ? deepseek.visionQuiz : 'auto',
             quizAccuracyMode: ['high', 'standard'].includes(deepseek.quizAccuracyMode) ? deepseek.quizAccuracyMode : 'high',
             examReview: deepseek.examReview !== false,
+            examDoubtReviewModels: Array.isArray(deepseek.examDoubtReviewModels)
+                ? deepseek.examDoubtReviewModels.map((m) => String(m || '').trim()).filter(Boolean)
+                : (typeof deepseek.examDoubtReviewModels === 'string'
+                    ? deepseek.examDoubtReviewModels.split(/[,\n，]+/).map((m) => m.trim()).filter(Boolean)
+                    : DEFAULT_CONFIG.deepseek.examDoubtReviewModels.slice()),
+            examDoubtIncludeSubjective: deepseek.examDoubtIncludeSubjective !== false,
+            examAutoNext: deepseek.examAutoNext !== false,
+            examAutoSubmit: deepseek.examAutoSubmit !== false,
+            examSubmitRequireNoError: deepseek.examSubmitRequireNoError !== false,
+            examAttachmentModel: typeof deepseek.examAttachmentModel === 'string' ? deepseek.examAttachmentModel.trim() : '',
         },
         server: {
             ...DEFAULT_CONFIG.server,
@@ -332,7 +372,7 @@ export function findServerUser(config, userId) {
 }
 
 export function ensureAdminUser(config, overridePassword = '') {
-    if (!config.server) config.server = { ...DEFAULT_CONFIG.server, users: [] };
+    if (!config.server) config.server = mergeConfig({}).server;
     if (!Array.isArray(config.server.users)) config.server.users = [];
 
     let generatedPassword = '';
@@ -412,8 +452,11 @@ export function hashServerPassword(password, saltHex = '') {
 
 export function verifyServerPassword(password, serverCfg) {
     if (!serverCfg?.passwordHash || !serverCfg?.passwordSalt) return false;
+    const hashHex = String(serverCfg.passwordHash).trim();
+    if (!/^[0-9a-f]{64}$/i.test(hashHex)) return false;
     try {
-        const expected = Buffer.from(serverCfg.passwordHash, 'hex');
+        const expected = Buffer.from(hashHex, 'hex');
+        if (expected.length !== 32) return false;
         const actual = scryptSync(String(password || ''), serverCfg.passwordSalt, expected.length);
         return expected.length === actual.length && timingSafeEqual(expected, actual);
     } catch {
@@ -422,7 +465,7 @@ export function verifyServerPassword(password, serverCfg) {
 }
 
 export function ensureServerSessionSecret(config) {
-    if (!config.server) config.server = { ...DEFAULT_CONFIG.server };
+    if (!config.server) config.server = mergeConfig({}).server;
     if (!config.server.sessionSecret) {
         config.server.sessionSecret = randomBytes(32).toString('hex');
         saveConfig(config);
@@ -447,6 +490,7 @@ export function loadConfig() {
         const text = readFileSync(configPath, 'utf8');
         return mergeConfig(JSON.parse(text));
     } catch {
+        backupCorruptFile(configPath);
         return mergeConfig({});
     }
 }
@@ -454,8 +498,7 @@ export function loadConfig() {
 export function saveConfig(config) {
     const normalized = mergeConfig(config);
     const configPath = getConfigPath();
-    mkdirSync(dirname(configPath), { recursive: true });
-    writeFileSync(configPath, `${JSON.stringify(normalized, null, 2)}\n`, 'utf8');
+    writeJsonAtomic(configPath, normalized);
     return normalized;
 }
 
@@ -484,30 +527,36 @@ export function loadQuizLedger() {
         records: [],
     };
     if (!existsSync(ledgerPath)) return empty;
+    const toNonNeg = (v) => (Number.isFinite(Number(v)) ? Math.max(0, Number(v)) : 0);
     try {
         const parsed = JSON.parse(readFileSync(ledgerPath, 'utf8'));
         return {
             totals: {
-                chapterQuizzes: Number(parsed?.totals?.chapterQuizzes || 0),
-                videoQuizzes: Number(parsed?.totals?.videoQuizzes || 0),
-                examQuizzes: Number(parsed?.totals?.examQuizzes || 0),
-                totalTokens: Number(parsed?.totals?.totalTokens || 0),
-                promptTokens: Number(parsed?.totals?.promptTokens || 0),
-                completionTokens: Number(parsed?.totals?.completionTokens || 0),
+                chapterQuizzes: toNonNeg(parsed?.totals?.chapterQuizzes),
+                videoQuizzes: toNonNeg(parsed?.totals?.videoQuizzes),
+                examQuizzes: toNonNeg(parsed?.totals?.examQuizzes),
+                totalTokens: toNonNeg(parsed?.totals?.totalTokens),
+                promptTokens: toNonNeg(parsed?.totals?.promptTokens),
+                completionTokens: toNonNeg(parsed?.totals?.completionTokens),
             },
             records: Array.isArray(parsed?.records) ? parsed.records : [],
         };
     } catch {
+        backupCorruptFile(ledgerPath);
         return empty;
     }
 }
 
 export function appendQuizLedgerRecord(entry) {
     const ledger = loadQuizLedger();
+    const toNonNeg = (v) => (Number.isFinite(Number(v)) ? Math.max(0, Number(v)) : 0);
     const kind = entry?.kind === 'video' ? 'video' : (entry?.kind === 'exam' ? 'exam' : 'chapter');
-    const promptTokens = Math.max(0, Number(entry?.promptTokens || 0));
-    const completionTokens = Math.max(0, Number(entry?.completionTokens || 0));
-    const totalTokens = Math.max(0, Number(entry?.totalTokens || (promptTokens + completionTokens)));
+    const promptTokens = toNonNeg(entry?.promptTokens);
+    const completionTokens = toNonNeg(entry?.completionTokens);
+    const rawTotal = entry?.totalTokens;
+    const totalTokens = (rawTotal !== undefined && rawTotal !== null && rawTotal !== '' && Number.isFinite(Number(rawTotal)))
+        ? Math.max(0, Number(rawTotal))
+        : (promptTokens + completionTokens);
     const rawScore = entry?.score;
     const parsedScore = (
         kind === 'chapter' &&
@@ -525,7 +574,7 @@ export function appendQuizLedgerRecord(entry) {
         courseName: String(entry?.courseName || '').trim().slice(0, 120),
         chapterTitle: String(entry?.chapterTitle || '').trim().slice(0, 120),
         kind,
-        questionCount: Math.max(0, Number(entry?.questionCount || 0)),
+        questionCount: toNonNeg(entry?.questionCount),
         score: parsedScore,
         gradeText: String(entry?.gradeText || '').trim().slice(0, 60),
         model: String(entry?.model || '').trim().slice(0, 60),
@@ -533,7 +582,7 @@ export function appendQuizLedgerRecord(entry) {
         promptTokens,
         completionTokens,
         totalTokens,
-        elapsedMs: Math.max(0, Number(entry?.elapsedMs || 0)),
+        elapsedMs: toNonNeg(entry?.elapsedMs),
     };
     if (kind === 'video') ledger.totals.videoQuizzes++;
     else if (kind === 'exam') ledger.totals.examQuizzes++;
@@ -546,8 +595,7 @@ export function appendQuizLedgerRecord(entry) {
         ledger.records = ledger.records.slice(-1000);
     }
     const ledgerPath = getQuizLedgerPath();
-    mkdirSync(dirname(ledgerPath), { recursive: true });
-    writeFileSync(ledgerPath, `${JSON.stringify(ledger, null, 2)}\n`, 'utf8');
+    writeJsonAtomic(ledgerPath, ledger);
     return { record, ledger };
 }
 
@@ -557,8 +605,7 @@ export function clearQuizLedger() {
         records: [],
     };
     const ledgerPath = getQuizLedgerPath();
-    mkdirSync(dirname(ledgerPath), { recursive: true });
-    writeFileSync(ledgerPath, `${JSON.stringify(empty, null, 2)}\n`, 'utf8');
+    writeJsonAtomic(ledgerPath, empty);
     return empty;
 }
 
@@ -586,7 +633,6 @@ export function saveOverviewCache(cache) {
         updatedAt: cache?.updatedAt || new Date().toISOString(),
         users: cache?.users && typeof cache.users === 'object' ? cache.users : {},
     };
-    mkdirSync(dirname(p), { recursive: true });
-    writeFileSync(p, `${JSON.stringify(normalized, null, 2)}\n`, 'utf8');
+    writeJsonAtomic(p, normalized);
     return normalized;
 }

@@ -14,9 +14,31 @@ const viteProc = spawn(process.execPath, [viteBin, '--host', '127.0.0.1', '--por
   stdio: 'inherit',
 });
 
+let electronProc = null;
+let viteExited = false;
+let cleaned = false;
+
+const cleanup = (code = 0) => {
+  if (cleaned) return;
+  cleaned = true;
+  if (electronProc && !electronProc.killed) {
+    try { electronProc.kill(); } catch { /* ignore */ }
+  }
+  if (viteProc && !viteProc.killed) {
+    try { viteProc.kill(); } catch { /* ignore */ }
+  }
+  process.exit(code);
+};
+
+viteProc.on('exit', (code) => {
+  viteExited = true;
+  cleanup(code ?? 1);
+});
+
 async function waitForServer(url, timeoutMs = 30000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
+    if (viteExited) throw new Error('Vite 开发服务器提前退出');
     try {
       const res = await fetch(url);
       if (res.ok) return;
@@ -28,13 +50,6 @@ async function waitForServer(url, timeoutMs = 30000) {
   throw new Error(`等待 Vite 开发服务器超时：${url}`);
 }
 
-const cleanup = (code = 0) => {
-  if (viteProc && !viteProc.killed) {
-    try { viteProc.kill(); } catch { /* ignore */ }
-  }
-  process.exit(code);
-};
-
 try {
   await waitForServer(devUrl);
 } catch (err) {
@@ -44,18 +59,12 @@ try {
 const env = { ...process.env, XXT_DEV_URL: devUrl };
 delete env.ELECTRON_RUN_AS_NODE;
 
-const electronProc = spawn(electronBin, ['.'], {
+electronProc = spawn(electronBin, ['.'], {
   cwd: appRoot,
   env,
   stdio: 'inherit',
 });
 
 electronProc.on('exit', (code) => cleanup(code ?? 0));
-viteProc.on('exit', (code) => {
-  if (!electronProc.killed) {
-    try { electronProc.kill(); } catch { /* ignore */ }
-  }
-  process.exit(code ?? 0);
-});
 process.on('SIGINT', () => cleanup(0));
 process.on('SIGTERM', () => cleanup(0));

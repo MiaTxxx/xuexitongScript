@@ -21,7 +21,8 @@ export function ToastStack({ items, onDismiss }: { items: ToastMessage[]; onDism
         return (
           <div
             key={item.id}
-            className="fl-flyout pointer-events-auto flex items-start gap-2.5 px-3.5 py-2.5 text-[13px]"
+            className="fl-flyout fl-toast-enter pointer-events-auto flex items-start gap-2.5 px-3.5 py-2.5 text-[13px] border-l-[3px]"
+            style={{ borderLeftColor: color }}
           >
             <Icon size={16} className="shrink-0 mt-0.5" style={{ color }} />
             <div className="flex-1 break-words leading-snug">{item.text}</div>

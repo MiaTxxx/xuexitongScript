@@ -4,7 +4,8 @@ import {
   ArrowUp,
   ArrowUpToLine,
   BookOpen,
-  ChevronRight,
+  ChevronDown,
+  Search,
   Link2,
   ListPlus,
   Loader2,
@@ -27,6 +28,11 @@ interface CoursesPageProps {
 }
 
 export function CoursesPage({ state, api, profileKey, onNavigate, onNotify }: CoursesPageProps) {
+  const [query, setQuery] = useState('');
+  const [showLinks, setShowLinks] = useState(false);
+  const [queueOpen, setQueueOpen] = useState(true);
+  const [progress, setProgress] = useState<Record<string, number>>({});
+  const [selectedUrl, setSelectedUrl] = useState('');
   const [courses, setCourses] = useState<CourseItem[]>([]);
   const [loadingCourses, setLoadingCourses] = useState(false);
   const [selectedCourse, setSelectedCourse] = useState<CourseItem | null>(null);
@@ -47,12 +53,22 @@ export function CoursesPage({ state, api, profileKey, onNavigate, onNotify }: Co
   useEffect(() => {
     courseReqSeq.current++;
     chapterReqSeq.current++;
+    queueReqSeq.current++;
+    setQuery('');
+    setShowLinks(false);
+    setQueueOpen(true);
+    setProgress({});
+    setSelectedUrl('');
     setCourses([]);
     setSelectedCourse(null);
     setChapters([]);
     setChapterProgress(null);
+    setCustomUrl('');
+    setCustomName('');
+    setQueue(null);
     setLoadingCourses(false);
     setLoadingChapters(false);
+    setLoadingQueue(false);
   }, [profileKey]);
 
   const loadQueue = useCallback(async () => {
@@ -79,17 +95,18 @@ export function CoursesPage({ state, api, profileKey, onNavigate, onNotify }: Co
       const res = await api.fetchCourses();
       if (seq !== courseReqSeq.current) return;
       setCourses(res.courses || []);
-      onNotify('ok', `已拉取 ${res.courses?.length || 0} 门已选课程`);
+      onNotify('ok', `已同步 ${res.courses?.length || 0} 门已选课程`);
     } catch (err) {
       if (seq !== courseReqSeq.current) return;
-      onNotify('err', err instanceof Error ? err.message : '拉取课程失败');
+      onNotify('err', err instanceof Error ? err.message : '同步课程失败');
     } finally {
       if (seq === courseReqSeq.current) setLoadingCourses(false);
     }
   };
 
-  const handleLoadChapters = async (course: CourseItem) => {
+  const handleLoadChapters = async (course: CourseItem, fromCustomUrl = false) => {
     const seq = ++chapterReqSeq.current;
+    setSelectedUrl(course.url);
     setSelectedCourse(course);
     setChapters([]);
     setChapterProgress(null);
@@ -99,7 +116,7 @@ export function CoursesPage({ state, api, profileKey, onNavigate, onNotify }: Co
       if (seq !== chapterReqSeq.current) return;
       const resolvedTitle = res.courseTitle || course.name || '学习通课程';
       setSelectedCourse({ ...course, name: resolvedTitle, url: res.courseUrl || course.url });
-      if (!customName.trim() && res.courseTitle) {
+      if (fromCustomUrl && !customName.trim() && res.courseTitle) {
         setCustomName(res.courseTitle);
       }
       if (res.directStudyUrl) {
@@ -110,6 +127,8 @@ export function CoursesPage({ state, api, profileKey, onNavigate, onNotify }: Co
       }
       setChapters(res.chapters || []);
       setChapterProgress(res.courseProgress || null);
+      const percent = res.courseProgress?.percent;
+      if (typeof percent === 'number') setProgress(prev => ({ ...prev, [course.url]: percent }));
     } catch (err) {
       if (seq !== chapterReqSeq.current) return;
       onNotify('err', err instanceof Error ? err.message : '读取章节失败');
@@ -121,7 +140,7 @@ export function CoursesPage({ state, api, profileKey, onNavigate, onNotify }: Co
   const recommendedIndex = useMemo(() => {
     if (!chapters.length) return -1;
     const idx = chapters.findIndex((c) => !c.locked && (!c.completed || c.unfinishedCount > 0));
-    return idx >= 0 ? idx : 0;
+    return idx;
   }, [chapters]);
 
   const handleStart = async (payload: { courseUrl?: string; studyUrl?: string; courseName: string; chapterTitle?: string; chapterIndex?: number }, key: string) => {
@@ -133,7 +152,7 @@ export function CoursesPage({ state, api, profileKey, onNavigate, onNotify }: Co
     } catch (err) {
       const urlForQueue = payload.courseUrl || payload.studyUrl || '';
       if (urlForQueue && ((err instanceof ApiError && err.status === 429) || (err instanceof Error && /已达上限/.test(err.message)))) {
-        if (window.confirm(`${err.message}\n\n是否将《${payload.courseName}》加入自动接力队列？空出槽位后会自动开刷。`)) {
+        if (window.confirm(`${err.message}\n\n是否将《${payload.courseName}》加入自动接力队列？空出槽位后会自动开始学习。`)) {
           try {
             const qRes = await api.addQueue({
               courseUrl: urlForQueue,
@@ -181,13 +200,13 @@ export function CoursesPage({ state, api, profileKey, onNavigate, onNotify }: Co
       return;
     }
     if (mode === 'chapters') {
-      handleLoadChapters({ name: customName.trim() || '自定义课程', url });
+      handleLoadChapters({ name: customName.trim() || '自定义课程', url }, true);
       return;
     }
     const trimmedName = customName.trim();
     if (mode === 'queue') {
       if (!trimmedName) {
-        onNotify('err', '加入排队请先填写课程名称（或先点「解析章节」自动识别）');
+        onNotify('err', '加入队列请先填写课程名称（或先点「解析章节」自动识别）');
         return;
       }
       handleAddQueue({ courseUrl: url, courseName: trimmedName }, 'custom-q');
@@ -207,23 +226,31 @@ export function CoursesPage({ state, api, profileKey, onNavigate, onNotify }: Co
     }
   };
 
+  const keyword = query.trim().toLowerCase();
+  const visibleCourses = courses.filter(c => [c.name, c.teacher].some(v => v?.toLowerCase().includes(keyword)));
+
   return (
-    <div className="flex flex-col gap-4 pb-4">
+    <div className="course-page flex flex-col gap-4 pb-4">
       <div className="flex items-center justify-between gap-3">
         <div>
-          <h1 className="text-[20px] font-semibold m-0 tracking-tight">选课与接力队列</h1>
+          <h1 className="text-[20px] font-semibold m-0 tracking-tight">选课与队列</h1>
           <p className="text-[12.5px] m-0 mt-0.5" style={{ color: 'var(--fl-text-secondary)' }}>
-            目标账号：{state?.targetUser?.displayName || '—'} · 拉取已选课程后可直接开刷、挑选起始章节，或加入自动接力队列。
+            目标账号：{state?.targetUser?.displayName || '—'}
           </p>
         </div>
-        <button type="button" className="fl-btn fl-btn-primary" onClick={handleFetchCourses} disabled={loadingCourses}>
+        <div className="flex gap-2 items-center">
+          <button type="button" className="fl-btn" aria-expanded={showLinks} onClick={() => setShowLinks(!showLinks)}>
+            <Link2 size={15} />通过链接添加
+          </button>
+          <button type="button" className="fl-btn fl-btn-primary" onClick={handleFetchCourses} disabled={loadingCourses}>
           {loadingCourses ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
-          拉取课程列表
-        </button>
+            同步课程
+          </button>
+        </div>
       </div>
 
       {/* 直达 URL 启动 */}
-      <div className="fl-card p-3.5 flex flex-wrap items-center gap-2">
+      {showLinks && <div className="fl-card p-3.5 flex flex-wrap items-center gap-2">
         <Link2 size={15} className="shrink-0 ml-1" style={{ color: 'var(--fl-text-tertiary)' }} />
         <input
           className="fl-input flex-1 min-w-[240px]"
@@ -246,28 +273,29 @@ export function CoursesPage({ state, api, profileKey, onNavigate, onNotify }: Co
         </button>
         <button type="button" className="fl-btn" disabled={Boolean(busyKey)} onClick={() => handleCustomStart('queue')}>
           <ListPlus size={13} />
-          加入排队
+          加入队列
         </button>
-      </div>
+      </div>}
 
       {/* 课程列表 + 章节明细双栏 */}
-      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-        <div className="fl-card xl:col-span-7 overflow-hidden flex flex-col">
+      <div className="course-split">
+        <div className="fl-card min-w-0 overflow-hidden flex flex-col">
           <div className="px-4 py-2.5 border-b flex items-center justify-between" style={{ borderColor: 'var(--fl-border)' }}>
-            <span className="font-semibold text-[13px]">已选课程 ({courses.length})</span>
-            <span className="text-[11.5px]" style={{ color: 'var(--fl-text-tertiary)' }}>
-              点击「章节」可从指定小节起播
-            </span>
+            <span className="font-semibold text-[13px]">已选课程 ({visibleCourses.length})</span>
+            <label className="flex items-center gap-2 w-1/2">
+              <Search size={15} className="shrink-0" />
+              <input type="search" className="fl-input min-w-0" aria-label="搜索课程或教师" placeholder="课程或教师" value={query} onChange={(e) => setQuery(e.target.value)} />
+            </label>
           </div>
           <div className="max-h-[380px] overflow-y-auto divide-y" style={{ borderColor: 'var(--fl-border)' }}>
-            {courses.length === 0 ? (
+            {visibleCourses.length === 0 ? (
               <div className="py-12 text-center px-4" style={{ color: 'var(--fl-text-tertiary)' }}>
                 <BookOpen size={26} strokeWidth={1.4} className="mx-auto mb-2 opacity-60" />
-                <div className="text-[13px]">点击右上角「拉取课程列表」读取当前账号课程</div>
+                <div className="text-[13px]">{loadingCourses ? '正在同步课程…' : courses.length ? '没有匹配的课程' : '点击「同步课程」读取当前账号的课程'}</div>
               </div>
             ) : (
-              courses.map((c, idx) => {
-                const isSel = selectedCourse?.url === c.url;
+              visibleCourses.map((c, idx) => {
+                const isSel = selectedUrl === c.url;
                 return (
                   <div
                     key={`${c.url}_${idx}`}
@@ -277,7 +305,7 @@ export function CoursesPage({ state, api, profileKey, onNavigate, onNotify }: Co
                       borderColor: 'var(--fl-border)',
                     }}
                   >
-                    <div className="min-w-0">
+                    <button className="course-select min-w-0 flex-1 text-left" aria-pressed={isSel} onClick={() => handleLoadChapters(c)}>
                       <div className="font-medium text-[13px] truncate" title={c.name}>
                         {c.name}
                       </div>
@@ -286,11 +314,12 @@ export function CoursesPage({ state, api, profileKey, onNavigate, onNotify }: Co
                           教师：{c.teacher}
                         </div>
                       )}
-                    </div>
+                    </button>
+                    {progress[c.url] != null && <span className="fl-caption tabular-nums">{progress[c.url]}%</span>}
                     <div className="flex items-center gap-1.5 shrink-0">
                       <button
                         type="button"
-                        className="fl-btn fl-btn-sm fl-btn-primary"
+                        className="fl-btn fl-btn-sm"
                         disabled={Boolean(busyKey)}
                         onClick={() => handleStart({ courseUrl: c.url, courseName: c.name }, `s_${idx}`)}
                       >
@@ -306,14 +335,6 @@ export function CoursesPage({ state, api, profileKey, onNavigate, onNotify }: Co
                         <ListPlus size={12} />
                         排队
                       </button>
-                      <button
-                        type="button"
-                        className="fl-btn fl-btn-sm fl-btn-subtle"
-                        onClick={() => handleLoadChapters(c)}
-                      >
-                        章节
-                        <ChevronRight size={13} />
-                      </button>
                     </div>
                   </div>
                 );
@@ -322,7 +343,7 @@ export function CoursesPage({ state, api, profileKey, onNavigate, onNotify }: Co
           </div>
         </div>
 
-        <div className="fl-card xl:col-span-5 overflow-hidden flex flex-col">
+        <div className="fl-card min-w-0 overflow-hidden flex flex-col">
           <div className="px-4 py-2.5 border-b flex items-center justify-between" style={{ borderColor: 'var(--fl-border)' }}>
             <span className="font-semibold text-[13px] truncate">
               {selectedCourse ? `章节：${selectedCourse.name}` : '章节目录'}
@@ -344,7 +365,7 @@ export function CoursesPage({ state, api, profileKey, onNavigate, onNotify }: Co
               </div>
             ) : !selectedCourse ? (
               <div className="py-12 text-center text-[12.5px] px-4" style={{ color: 'var(--fl-text-tertiary)' }}>
-                从左侧选择一门课程即可展开章节并指定起播位置。
+                点击课程名称查看章节
               </div>
             ) : chapters.length === 0 ? (
               <div className="py-10 text-center text-[12.5px]" style={{ color: 'var(--fl-text-tertiary)' }}>
@@ -392,7 +413,7 @@ export function CoursesPage({ state, api, profileKey, onNavigate, onNotify }: Co
                         )
                       }
                     >
-                      从此节播
+                      从此节开始
                     </button>
                   )}
                 </div>
@@ -407,7 +428,7 @@ export function CoursesPage({ state, api, profileKey, onNavigate, onNotify }: Co
       <div className="fl-card overflow-hidden">
         <div className="px-4 py-2.5 border-b flex flex-wrap items-center justify-between gap-2" style={{ borderColor: 'var(--fl-border)' }}>
           <div className="flex flex-wrap items-center gap-2">
-            <span className="font-semibold text-[13px]">自动接力排队队列 ({queue?.items?.length || 0})</span>
+            <span className="font-semibold text-[13px]"><button className="fl-btn fl-btn-subtle" aria-expanded={queueOpen} onClick={() => setQueueOpen(!queueOpen)}><ChevronDown size={15} className={queueOpen ? undefined : '-rotate-90'} />接力队列 ({queue?.items?.length || 0})</button></span>
             <span className={`fl-badge ${queue?.enabled !== false ? 'fl-badge-ok' : 'fl-badge-warn'}`}>
               {queue?.enabled !== false ? '自动调度已开' : '自动调度已暂停'}
             </span>
@@ -442,15 +463,15 @@ export function CoursesPage({ state, api, profileKey, onNavigate, onNotify }: Co
                 </button>
               </>
             )}
-            <button type="button" className="fl-btn fl-btn-sm fl-btn-subtle" onClick={loadQueue} disabled={loadingQueue}>
+            <button type="button" className="fl-btn fl-btn-sm fl-btn-subtle" aria-label="刷新队列" onClick={loadQueue} disabled={loadingQueue}>
               <RefreshCw size={12} className={loadingQueue ? 'animate-spin' : ''} />
             </button>
           </div>
         </div>
-        <div className="divide-y" style={{ borderColor: 'var(--fl-border)' }}>
+        <div hidden={!queueOpen} className="divide-y" style={{ borderColor: 'var(--fl-border)' }}>
           {!queue?.items?.length ? (
             <div className="py-7 text-center text-[12.5px]" style={{ color: 'var(--fl-text-tertiary)' }}>
-              当前排队队列为空。当前并发槽位占满时，把课程加入排队即可在空出槽位后自动开刷。
+              暂无排队课程
             </div>
           ) : (
             queue.items.map((item, idx) => (

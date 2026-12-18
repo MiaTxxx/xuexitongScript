@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { RefreshCw, Trash2 } from 'lucide-react';
+import { Award, BarChart3, Coins, Eye, RefreshCw, Trash2 } from 'lucide-react';
 import type { LedgerView, PublicAppState } from '../../shared/types';
 import type { createApiClient } from '../services/client';
 import { formatDateTime, formatNumber } from '../utils/format';
@@ -79,7 +79,7 @@ export function LedgerPage({ state, api, profileId, onNotify }: LedgerPageProps)
     <div className="flex flex-col gap-4 pb-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h1 className="text-[20px] font-semibold m-0 tracking-tight">战绩与 Token 账单</h1>
+          <h1 className="text-[20px] font-semibold m-0 tracking-tight">学习统计</h1>
           <p className="text-[12.5px] m-0 mt-0.5" style={{ color: 'var(--fl-text-secondary)' }}>
             按章节测验 / 视频弹题 / 考试辅助分类统计得分与 Token 估算开销（单价 ${view?.pricePerMillionUsd ?? 0.025} / 百万 Token）。
           </p>
@@ -112,36 +112,68 @@ export function LedgerPage({ state, api, profileId, onNotify }: LedgerPageProps)
         </div>
       </div>
 
-      {/* KPI 汇总 */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="fl-card p-4">
-          <div className="text-[12px]" style={{ color: 'var(--fl-text-secondary)' }}>累计调用次数</div>
-          <div className="text-[24px] font-semibold mt-1 tabular-nums">{formatNumber(s?.totalQuizzes)}</div>
+      {/* 冰川玻璃 KPI 汇总 */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <div className="fl-card fl-card-hover p-4">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12px] font-medium" style={{ color: 'var(--fl-text-secondary)' }}>累计调用次数</span>
+            <span
+              className="w-[26px] h-[26px] rounded-[8px] flex items-center justify-center text-white shrink-0"
+              style={{ background: 'linear-gradient(135deg, #0ea5e9, #2563eb)', boxShadow: '0 4px 10px -2px rgba(37, 99, 235, 0.3)' }}
+            >
+              <BarChart3 size={14} />
+            </span>
+          </div>
+          <div className="text-[24px] font-semibold mt-1.5 tabular-nums tracking-tight">{formatNumber(s?.totalQuizzes)}</div>
           <div className="text-[11.5px] mt-1" style={{ color: 'var(--fl-text-tertiary)' }}>
             章节 {s?.chapterQuizzes || 0} · 弹题 {s?.videoQuizzes || 0} · 考试 {s?.examQuizzes || 0}
           </div>
         </div>
-        <div className="fl-card p-4">
-          <div className="text-[12px]" style={{ color: 'var(--fl-text-secondary)' }}>章节测验均分</div>
-          <div className="text-[24px] font-semibold mt-1 tabular-nums" style={{ color: 'var(--fl-ok)' }}>
+        <div className="fl-card fl-card-hover p-4">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12px] font-medium" style={{ color: 'var(--fl-text-secondary)' }}>章节测验均分</span>
+            <span
+              className="w-[26px] h-[26px] rounded-[8px] flex items-center justify-center text-white shrink-0"
+              style={{ background: 'linear-gradient(135deg, #10b981, #059669)', boxShadow: '0 4px 10px -2px rgba(16, 185, 129, 0.3)' }}
+            >
+              <Award size={14} />
+            </span>
+          </div>
+          <div className="text-[24px] font-semibold mt-1.5 tabular-nums tracking-tight" style={{ color: 'var(--fl-ok)' }}>
             {s?.avgScore !== null && s?.avgScore !== undefined ? `${s.avgScore} 分` : '—'}
           </div>
           <div className="text-[11.5px] mt-1" style={{ color: 'var(--fl-text-tertiary)' }}>
             满分 {s?.perfectCount || 0} / {s?.scoredCount || 0}{s?.perfectRate !== null && s?.perfectRate !== undefined ? ` (${s.perfectRate}%)` : ''}
           </div>
         </div>
-        <div className="fl-card p-4">
-          <div className="text-[12px]" style={{ color: 'var(--fl-text-secondary)' }}>视觉识题占比</div>
-          <div className="text-[24px] font-semibold mt-1 tabular-nums">
+        <div className="fl-card fl-card-hover p-4">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12px] font-medium" style={{ color: 'var(--fl-text-secondary)' }}>视觉识题占比</span>
+            <span
+              className="w-[26px] h-[26px] rounded-[8px] flex items-center justify-center text-white shrink-0"
+              style={{ background: 'linear-gradient(135deg, #6366f1, #8b5cf6)', boxShadow: '0 4px 10px -2px rgba(99, 102, 241, 0.3)' }}
+            >
+              <Eye size={14} />
+            </span>
+          </div>
+          <div className="text-[24px] font-semibold mt-1.5 tabular-nums tracking-tight">
             {s?.totalQuizzes ? `${Math.round(((s.visionCount || 0) / s.totalQuizzes) * 100)}%` : '0%'}
           </div>
           <div className="text-[11.5px] mt-1" style={{ color: 'var(--fl-text-tertiary)' }}>
             视觉 {s?.visionCount || 0} 次 · 纯文本 {s?.textOnlyCount || 0} 次
           </div>
         </div>
-        <div className="fl-card p-4">
-          <div className="text-[12px]" style={{ color: 'var(--fl-text-secondary)' }}>累计 Token / 估算费用</div>
-          <div className="text-[24px] font-semibold mt-1 tabular-nums">
+        <div className="fl-card fl-card-hover p-4">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12px] font-medium" style={{ color: 'var(--fl-text-secondary)' }}>累计 Token / 估算费用</span>
+            <span
+              className="w-[26px] h-[26px] rounded-[8px] flex items-center justify-center text-white shrink-0"
+              style={{ background: 'linear-gradient(135deg, #f59e0b, #ea580c)', boxShadow: '0 4px 10px -2px rgba(245, 158, 11, 0.3)' }}
+            >
+              <Coins size={14} />
+            </span>
+          </div>
+          <div className="text-[24px] font-semibold mt-1.5 tabular-nums tracking-tight">
             ¥{(s?.estimatedCny || 0).toFixed(3)}
           </div>
           <div className="text-[11.5px] mt-1 tabular-nums" style={{ color: 'var(--fl-text-tertiary)' }}>
@@ -157,7 +189,7 @@ export function LedgerPage({ state, api, profileId, onNotify }: LedgerPageProps)
             各账号统计
           </div>
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-[12.5px] border-collapse">
+            <table className="fl-table w-full text-left text-[12.5px] border-collapse">
               <thead>
                 <tr style={{ background: 'var(--fl-card-subtle)', color: 'var(--fl-text-secondary)' }}>
                   <th className="px-4 py-2 font-medium">账号</th>
@@ -170,15 +202,15 @@ export function LedgerPage({ state, api, profileId, onNotify }: LedgerPageProps)
                 </tr>
               </thead>
               <tbody className="divide-y" style={{ borderColor: 'var(--fl-border)' }}>
-                {view?.byUser.map((u) => (
+                {(view?.byUser || []).map((u) => (
                   <tr key={u.userId} style={{ borderColor: 'var(--fl-border)' }}>
                     <td className="px-4 py-2 font-medium">{u.displayName} ({u.userId})</td>
-                    <td className="px-3 py-2 tabular-nums">{u.chapterQuizzes} / {u.videoQuizzes} / {u.examQuizzes}</td>
-                    <td className="px-3 py-2 tabular-nums">{u.avgScore !== null ? u.avgScore : '—'}</td>
-                    <td className="px-3 py-2 tabular-nums">{u.perfectRate !== null ? `${u.perfectRate}%` : '—'}</td>
-                    <td className="px-3 py-2 tabular-nums">{u.visionCount}</td>
+                    <td className="px-3 py-2 tabular-nums">{u.chapterQuizzes ?? 0} / {u.videoQuizzes ?? 0} / {u.examQuizzes ?? 0}</td>
+                    <td className="px-3 py-2 tabular-nums">{u.avgScore != null ? u.avgScore : '—'}</td>
+                    <td className="px-3 py-2 tabular-nums">{u.perfectRate != null ? `${u.perfectRate}%` : '—'}</td>
+                    <td className="px-3 py-2 tabular-nums">{u.visionCount ?? 0}</td>
                     <td className="px-3 py-2 tabular-nums">{formatNumber(u.totalTokens)}</td>
-                    <td className="px-4 py-2 text-right tabular-nums">¥{u.estimatedCny.toFixed(3)}</td>
+                    <td className="px-4 py-2 text-right tabular-nums">¥{Number(u.estimatedCny || 0).toFixed(3)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -222,7 +254,7 @@ export function LedgerPage({ state, api, profileId, onNotify }: LedgerPageProps)
               暂无作答记录。
             </div>
           ) : (
-            <table className="w-full text-left text-[12px] border-collapse">
+            <table className="fl-table w-full text-left text-[12px] border-collapse">
               <thead>
                 <tr style={{ background: 'var(--fl-card-subtle)', color: 'var(--fl-text-secondary)' }}>
                   <th className="px-4 py-2 font-medium">时间</th>

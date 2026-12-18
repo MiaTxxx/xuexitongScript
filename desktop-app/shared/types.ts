@@ -34,6 +34,11 @@ export interface SaveRemoteProfileInput {
 
 export interface ShellPrefs {
   theme: ThemeMode;
+  density: 'compact' | 'standard' | 'spacious';
+  accent: 'blue' | 'indigo' | 'teal';
+  scale: 90 | 100 | 110 | 125;
+  reduceMotion: boolean;
+  glass: boolean;
   closeBehavior: CloseBehavior;
   openAtLogin: boolean;
   notifyEnabled: boolean;
@@ -103,6 +108,12 @@ export interface SafeConfigView {
   platform: string;
   browserName: string;
   browserFound: boolean;
+  odaConverter?: {
+    configuredPath: string;
+    detectedPath: string;
+    found: boolean;
+    downloadUrl: string;
+  };
   mode: 'full' | 'v3';
   playbackRate: number;
   fullModePlaybackRate: number;
@@ -124,6 +135,12 @@ export interface SafeConfigView {
     enableThinking?: boolean;
     visionQuiz?: 'auto' | 'always' | 'off';
     quizAccuracyMode?: 'high' | 'standard';
+    examDoubtReviewModels?: string[];
+    examDoubtIncludeSubjective?: boolean;
+    examAutoNext?: boolean;
+    examAutoSubmit?: boolean;
+    examSubmitRequireNoError?: boolean;
+    examAttachmentModel?: string;
   };
   server?: {
     maxConcurrentSessions: number;
@@ -196,12 +213,45 @@ export interface PendingConfirmInfo {
 }
 
 export type ExamTier =
+  | 'upload_manual'
+  | 'upload_pending'
   | 'error'
   | 'arbitrated'
   | 'majority'
   | 'subjective'
+  | 'upload_done'
   | 'skipped_draft'
   | 'unanimous';
+
+export interface ExamAttachmentMaterial {
+  name: string;
+  summary: string;
+  supported: boolean;
+}
+
+export interface ExamAttachmentInfo {
+  status: 'pending' | 'ready' | 'manual' | 'uploaded' | string;
+  format?: string;
+  fileName?: string;
+  filePath?: string;
+  auxDxfPath?: string;
+  sizeBytes?: number;
+  previewDataUrl?: string;
+  previewText?: string;
+  summary?: string;
+  complexity?: string;
+  needsManual?: boolean;
+  manualReason?: string;
+  selfCheckNote?: string;
+  odaConverted?: boolean;
+  model?: string;
+  notes?: string[];
+  materials?: ExamAttachmentMaterial[];
+  userInstruction?: string;
+  uploadedAt?: string;
+  companionText?: string;
+  canAutoUpload?: boolean;
+}
 
 export interface ExamCandidate {
   answer: string;
@@ -220,7 +270,12 @@ export interface ExamReviewItem {
   answer?: string;
   error?: string;
   analysis?: string;
+  reviewChain?: string;
+  escalated?: boolean;
+  overturned?: boolean;
+  stillDisputed?: boolean;
   candidates?: ExamCandidate[];
+  attachment?: ExamAttachmentInfo;
 }
 
 export interface ExamReviewReport {
@@ -231,6 +286,10 @@ export interface ExamReviewReport {
   counts?: {
     total?: number;
     needAttention?: number;
+    upload_manual?: number;
+    upload_pending?: number;
+    upload_done?: number;
+    uploadUnfinished?: number;
     error?: number;
     arbitrated?: number;
     majority?: number;
@@ -551,13 +610,15 @@ export interface DesktopBridge {
   };
   window: {
     control: (action: 'minimize' | 'maximize' | 'close') => Promise<{ maximized?: boolean }>;
+    setMini: (enabled: boolean, opacity?: number) => Promise<boolean>;
+    onMiniClosed: (cb: () => void) => () => void;
     isMaximized: () => Promise<boolean>;
     onMaximizedChange: (cb: (maximized: boolean) => void) => () => void;
     openExamCompanion: () => Promise<{ ok: boolean }>;
     closeExamCompanion: () => Promise<{ ok: boolean }>;
     setAlwaysOnTop: (flag: boolean) => Promise<{ alwaysOnTop: boolean }>;
     onNavigate: (cb: (tab: NavTab) => void) => () => void;
-    onActiveChanged: (cb: (payload: { activeProfileId: string; actAs: string }) => void) => () => void;
+    onActiveChanged: (cb: (payload: { activeProfileId: string; actAs: string; reset?: boolean }) => void) => () => void;
   };
   shell: {
     getPrefs: () => Promise<ShellPrefs>;
@@ -566,6 +627,9 @@ export interface DesktopBridge {
     savePng: (dataUrl: string, defaultName: string) => Promise<{ ok: boolean; filePath?: string; error?: string }>;
     getMeta: () => Promise<{ version: string; platform: string; electron: string; node: string; isWin11: boolean }>;
     openExternal: (url: string) => Promise<{ ok: boolean }>;
+    openLocalPath: (filePath: string, reveal?: boolean) => Promise<{ ok: boolean; error?: string }>;
+    readLocalFileBase64: (filePath: string) => Promise<{ ok: boolean; fileName?: string; sizeBytes?: number; contentBase64?: string; error?: string }>;
+    pickLocalFile: (opts?: { title?: string; filters?: Array<{ name: string; extensions: string[] }> }) => Promise<{ canceled: boolean; filePath: string }>;
   };
 }
 

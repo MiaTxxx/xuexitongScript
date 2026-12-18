@@ -14,18 +14,31 @@ import {
   X,
 } from 'lucide-react';
 import type { AdminUserRow, NavTab, SystemHealthInfo } from '../../shared/types';
+import { RadialGauge, UserAvatar } from '../components/GlacierVisuals';
 import type { createApiClient } from '../services/client';
 import { formatEtaText, formatUptime, getSessionStateMeta } from '../utils/format';
 
 interface AdminPageProps {
   api: ReturnType<typeof createApiClient>;
+  isLocal: boolean;
+  currentUserId: string;
   actAs: string;
   onActAsUser: (userId: string, goTab: NavTab) => void;
   onDeletedActAsUser: () => void;
+  onSelfPasswordReset?: (newPassword: string) => Promise<void>;
   onNotify: (tone: 'ok' | 'err' | 'info', text: string) => void;
 }
 
-export function AdminPage({ api, actAs, onActAsUser, onDeletedActAsUser, onNotify }: AdminPageProps) {
+export function AdminPage({
+  api,
+  isLocal,
+  currentUserId,
+  actAs,
+  onActAsUser,
+  onDeletedActAsUser,
+  onSelfPasswordReset,
+  onNotify,
+}: AdminPageProps) {
   const [users, setUsers] = useState<AdminUserRow[]>([]);
   const [health, setHealth] = useState<SystemHealthInfo | null>(null);
   const [loading, setLoading] = useState(false);
@@ -44,13 +57,18 @@ export function AdminPage({ api, actAs, onActAsUser, onDeletedActAsUser, onNotif
     const seq = ++reqSeqRef.current;
     setLoading(true);
     try {
-      const [uRes, hRes] = await Promise.all([api.getAdminUsers(), api.getSystemHealth()]);
+      const [uRes, hRes] = await Promise.allSettled([api.getAdminUsers(), api.getSystemHealth()]);
       if (seq !== reqSeqRef.current) return;
-      setUsers(uRes.users || []);
-      setHealth(hRes);
-    } catch (err) {
-      if (seq === reqSeqRef.current) {
-        onNotify('err', err instanceof Error ? err.message : '读取管理数据失败');
+      if (uRes.status === 'fulfilled') {
+        setUsers(uRes.value.users || []);
+      } else {
+        const err = uRes.reason;
+        onNotify('err', err instanceof Error ? err.message : '读取用户列表失败');
+      }
+      if (hRes.status === 'fulfilled') {
+        setHealth(hRes.value);
+      } else {
+        setHealth(null);
       }
     } finally {
       if (seq === reqSeqRef.current) setLoading(false);
@@ -58,6 +76,8 @@ export function AdminPage({ api, actAs, onActAsUser, onDeletedActAsUser, onNotif
   }, [api, onNotify]);
 
   useEffect(() => {
+    setUsers([]);
+    setHealth(null);
     setIssuedCred(null);
     setResetTargetId(null);
     load();
@@ -121,10 +141,14 @@ export function AdminPage({ api, actAs, onActAsUser, onDeletedActAsUser, onNotif
       const shownPw = res.generatedPassword || res.password || trimmed;
       setResetTargetId(null);
       setResetPasswordInput('');
-      if (shownPw) {
-        setIssuedCred({ title: '密码已重置（原登录会话已自动失效）', userId: targetId, password: shownPw });
+      if (!isLocal && targetId === currentUserId && shownPw && onSelfPasswordReset) {
+        await onSelfPasswordReset(shownPw);
+      } else {
+        if (shownPw) {
+          setIssuedCred({ title: '密码已重置（原登录会话已自动失效）', userId: targetId, password: shownPw });
+        }
+        onNotify('ok', `已重置「${targetId}」的登录密码`);
       }
-      onNotify('ok', `已重置「${targetId}」的登录密码`);
     } catch (err) {
       onNotify('err', err instanceof Error ? err.message : '重置失败');
     } finally {
@@ -194,49 +218,96 @@ export function AdminPage({ api, actAs, onActAsUser, onDeletedActAsUser, onNotif
         </div>
       </div>
 
-      {/* 宿主机健康监控 */}
+      {/* 宿主机健康监控 · SVG 发光仪表盘 */}
       {health && (
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-          <div className="fl-card p-4">
-            <div className="flex items-center justify-between text-[12px]" style={{ color: 'var(--fl-text-secondary)' }}>
-              <span className="flex items-center gap-1.5"><Cpu size={14} /> CPU ({health.cpuCount} 核)</span>
-              <span className="font-semibold tabular-nums" style={{ color: 'var(--fl-text)' }}>{health.cpuPercent}%</span>
-            </div>
-            <div className="fl-progress mt-2">
-              <div className="fl-progress-bar" style={{ width: `${Math.min(100, health.cpuPercent)}%` }} />
-            </div>
-            <div className="text-[11.5px] mt-1.5 tabular-nums" style={{ color: 'var(--fl-text-tertiary)' }}>
-              负载 {health.load1.toFixed(2)} / {health.load5.toFixed(2)} / {health.load15.toFixed(2)} · 进程运行 {formatUptime(health.processUptimeSec)}
-            </div>
-          </div>
-
-          <div className="fl-card p-4">
-            <div className="flex items-center justify-between text-[12px]" style={{ color: 'var(--fl-text-secondary)' }}>
-              <span className="flex items-center gap-1.5"><MemoryStick size={14} /> 内存</span>
-              <span className="font-semibold tabular-nums" style={{ color: 'var(--fl-text)' }}>{health.mem.percent}%</span>
-            </div>
-            <div className="fl-progress mt-2">
-              <div
-                className="fl-progress-bar"
-                style={{ width: `${Math.min(100, health.mem.percent)}%`, background: health.mem.percent > 85 ? 'var(--fl-err)' : 'var(--fl-accent)' }}
-              />
-            </div>
-            <div className="text-[11.5px] mt-1.5 tabular-nums" style={{ color: 'var(--fl-text-tertiary)' }}>
-              {health.mem.usedMb} / {health.mem.totalMb} MB · Node RSS {health.nodeRssMb} MB
-              {health.zram.totalMb > 0 ? ` · zram ${health.zram.usedMb}/${health.zram.totalMb} MB` : ''}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5">
+          <div className="fl-card fl-card-hover p-4 flex items-center gap-3.5">
+            <RadialGauge
+              percent={Number(health.cpuPercent || 0)}
+              size={70}
+              strokeWidth={6.5}
+              tone={Number(health.cpuPercent || 0) > 85 ? 'rose' : 'sky'}
+              label="CPU"
+            />
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center justify-between text-[12px]" style={{ color: 'var(--fl-text-secondary)' }}>
+                <span className="flex items-center gap-1.5 font-medium"><Cpu size={14} style={{ color: 'var(--fl-accent-text)' }} /> CPU ({health.cpuCount ?? 0} 核)</span>
+                <span className="font-semibold tabular-nums" style={{ color: 'var(--fl-text)' }}>{health.cpuPercent ?? 0}%</span>
+              </div>
+              <div className="fl-progress mt-2">
+                <div className="fl-progress-bar" style={{ width: `${Math.min(100, Number(health.cpuPercent || 0))}%` }} />
+              </div>
+              <div className="text-[11px] mt-1.5 tabular-nums truncate" style={{ color: 'var(--fl-text-tertiary)' }}>
+                负载 {Number(health.load1 || 0).toFixed(2)} / {Number(health.load5 || 0).toFixed(2)} / {Number(health.load15 || 0).toFixed(2)}
+              </div>
+              <div className="text-[11px] tabular-nums truncate" style={{ color: 'var(--fl-text-tertiary)' }}>
+                进程运行 {formatUptime(health.processUptimeSec || 0)}
+              </div>
             </div>
           </div>
 
-          <div className="fl-card p-4">
-            <div className="flex items-center justify-between text-[12px]" style={{ color: 'var(--fl-text-secondary)' }}>
-              <span className="flex items-center gap-1.5"><HardDrive size={14} /> 磁盘 / 会话</span>
-              <span className="font-semibold tabular-nums" style={{ color: 'var(--fl-text)' }}>{health.disk.percent}%</span>
+          <div className="fl-card fl-card-hover p-4 flex items-center gap-3.5">
+            <RadialGauge
+              percent={Number(health.mem?.percent || 0)}
+              size={70}
+              strokeWidth={6.5}
+              tone={Number(health.mem?.percent || 0) > 85 ? 'rose' : Number(health.mem?.percent || 0) > 70 ? 'amber' : 'violet'}
+              label="内存"
+            />
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center justify-between text-[12px]" style={{ color: 'var(--fl-text-secondary)' }}>
+                <span className="flex items-center gap-1.5 font-medium"><MemoryStick size={14} style={{ color: 'var(--fl-accent-2)' }} /> 内存</span>
+                <span className="font-semibold tabular-nums" style={{ color: 'var(--fl-text)' }}>{health.mem?.percent ?? 0}%</span>
+              </div>
+              <div className="fl-progress mt-2">
+                <div
+                  className="fl-progress-bar"
+                  style={{
+                    width: `${Math.min(100, Number(health.mem?.percent || 0))}%`,
+                    background: Number(health.mem?.percent || 0) > 85
+                      ? 'linear-gradient(90deg, #ef4444, #ec4899)'
+                      : 'linear-gradient(90deg, #6366f1, #38bdf8)',
+                  }}
+                />
+              </div>
+              <div className="text-[11px] mt-1.5 tabular-nums truncate" style={{ color: 'var(--fl-text-tertiary)' }}>
+                {health.mem?.usedMb ?? 0} / {health.mem?.totalMb ?? 0} MB
+              </div>
+              <div className="text-[11px] tabular-nums truncate" style={{ color: 'var(--fl-text-tertiary)' }}>
+                Node RSS {health.nodeRssMb ?? 0} MB
+                {(health.zram?.totalMb || 0) > 0 ? ` · zram ${health.zram?.usedMb ?? 0}/${health.zram?.totalMb ?? 0} MB` : ''}
+              </div>
             </div>
-            <div className="fl-progress mt-2">
-              <div className="fl-progress-bar" style={{ width: `${Math.min(100, health.disk.percent)}%`, background: 'var(--fl-ok)' }} />
-            </div>
-            <div className="text-[11.5px] mt-1.5 tabular-nums" style={{ color: 'var(--fl-text-tertiary)' }}>
-              已用 {health.disk.usedGb} / {health.disk.totalGb} GB · 活跃会话 {health.activeSessions} · {health.platform}
+          </div>
+
+          <div className="fl-card fl-card-hover p-4 flex items-center gap-3.5">
+            <RadialGauge
+              percent={Number(health.disk?.percent || 0)}
+              size={70}
+              strokeWidth={6.5}
+              tone="emerald"
+              label="磁盘"
+            />
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center justify-between text-[12px]" style={{ color: 'var(--fl-text-secondary)' }}>
+                <span className="flex items-center gap-1.5 font-medium"><HardDrive size={14} style={{ color: 'var(--fl-ok)' }} /> 磁盘 / 会话</span>
+                <span className="font-semibold tabular-nums" style={{ color: 'var(--fl-text)' }}>{health.disk?.percent ?? 0}%</span>
+              </div>
+              <div className="fl-progress mt-2">
+                <div
+                  className="fl-progress-bar"
+                  style={{
+                    width: `${Math.min(100, Number(health.disk?.percent || 0))}%`,
+                    background: 'linear-gradient(90deg, #10b981, #0ea5e9)',
+                  }}
+                />
+              </div>
+              <div className="text-[11px] mt-1.5 tabular-nums truncate" style={{ color: 'var(--fl-text-tertiary)' }}>
+                已用 {health.disk?.usedGb ?? 0} / {health.disk?.totalGb ?? 0} GB
+              </div>
+              <div className="text-[11px] tabular-nums truncate" style={{ color: 'var(--fl-text-tertiary)' }}>
+                活跃会话 {health.activeSessions ?? 0} · {health.platform || '—'}
+              </div>
             </div>
           </div>
         </div>
@@ -299,7 +370,7 @@ export function AdminPage({ api, actAs, onActAsUser, onDeletedActAsUser, onNotif
           账号列表 ({users.length})
         </div>
         <div className="overflow-x-auto">
-          <table className="w-full text-left text-[12.5px] border-collapse">
+          <table className="fl-table w-full text-left text-[12.5px] border-collapse">
             <thead>
               <tr style={{ background: 'var(--fl-card-subtle)', color: 'var(--fl-text-secondary)' }}>
                 <th className="px-4 py-2 font-medium">账号</th>
@@ -316,7 +387,8 @@ export function AdminPage({ api, actAs, onActAsUser, onDeletedActAsUser, onNotif
                 return (
                   <tr key={u.id} style={{ borderColor: 'var(--fl-border)' }}>
                     <td className="px-4 py-2.5">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center gap-2">
+                        <UserAvatar name={u.displayName} seed={u.id} size={26} />
                         <span className="font-medium">{u.displayName}</span>
                         <span className="text-[11.5px]" style={{ color: 'var(--fl-text-tertiary)' }}>({u.id})</span>
                         {u.role === 'admin' && <span className="fl-badge fl-badge-info !text-[10.5px]">管理员</span>}
@@ -363,9 +435,11 @@ export function AdminPage({ api, actAs, onActAsUser, onDeletedActAsUser, onNotif
                             <Square size={11} fill="currentColor" />
                           </button>
                         )}
-                        <button type="button" className="fl-btn fl-btn-sm fl-btn-subtle" title="重置密码" onClick={() => openResetModal(u.id)}>
-                          <KeyRound size={12} />
-                        </button>
+                        {!(isLocal && u.role === 'admin') && (
+                          <button type="button" className="fl-btn fl-btn-sm fl-btn-subtle" title="重置密码" onClick={() => openResetModal(u.id)}>
+                            <KeyRound size={12} />
+                          </button>
+                        )}
                         {u.role !== 'admin' && (
                           <button type="button" className="fl-btn fl-btn-sm fl-btn-subtle" style={{ color: 'var(--fl-err)' }} title="删除" onClick={() => handleDeleteUser(u.id)}>
                             <Trash2 size={12} />

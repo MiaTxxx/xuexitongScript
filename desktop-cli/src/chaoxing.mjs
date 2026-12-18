@@ -234,7 +234,10 @@ export async function loginWithPassword(config, phone, password, onStatus = () =
 
         for (let i = 0; i < 35; i++) {
             await sleepDelay(450);
-            const currentUrl = await browser.getCurrentUrl();
+            if (browser.exited || !browser.pageCdp || browser.pageCdp.closed) {
+                return { loggedIn: false, error: '浏览器意外关闭，登录已中止' };
+            }
+            const currentUrl = await browser.getCurrentUrl().catch(() => '');
             const cookies = await browser.getAllCookies().catch(() => []);
             const onLoginPage = /passport2\.chaoxing\.com\/login/i.test(currentUrl);
 
@@ -332,6 +335,9 @@ export async function loginWithTerminalQr(config, callbacks = {}) {
             }
 
             await sleepDelay(900);
+            if (browser.exited || !browser.pageCdp || browser.pageCdp.closed) {
+                return { loggedIn: false, cancelled: false, error: '浏览器意外关闭，扫码登录已中止', userName: '' };
+            }
 
             let currentUrl = '';
             try {
@@ -721,13 +727,19 @@ export async function openChapterStudyUrl(browser, chapter) {
     const waitForStudyReady = async () => {
         for (let i = 0; i < 70; i++) {
             await sleepDelay(500);
-            const cur = await browser.getCurrentUrl();
+            if (browser.exited || !browser.pageCdp || browser.pageCdp.closed) {
+                throw new Error('浏览器连接已断开，无法打开章节页面');
+            }
+            const cur = await browser.getCurrentUrl().catch(() => '');
+            if (/passport2\.chaoxing\.com\/login/i.test(cur)) {
+                return cur;
+            }
             if (/\/mycourse\/studentstudy/i.test(cur)) {
                 const hasTree = await browser.pageCdp.evaluate('Boolean(document.querySelector("#coursetree"))').catch(() => false);
                 if (hasTree) return cur;
             }
         }
-        return browser.getCurrentUrl();
+        return browser.getCurrentUrl().catch(() => '');
     };
 
     if (chapter?.studyUrl && !/^javascript:/i.test(chapter.studyUrl)) {
@@ -772,7 +784,13 @@ export async function openChapterStudyUrl(browser, chapter) {
 
     for (let i = 0; i < 70; i++) {
         await sleepDelay(500);
-        const cur = await browser.getCurrentUrl();
+        if (browser.exited || !browser.pageCdp || browser.pageCdp.closed) {
+            throw new Error('浏览器连接已断开，无法打开章节页面');
+        }
+        const cur = await browser.getCurrentUrl().catch(() => '');
+        if (/passport2\.chaoxing\.com\/login/i.test(cur)) {
+            return cur;
+        }
         if (/\/mycourse\/studentstudy/i.test(cur)) {
             const hasTree = await browser.pageCdp.evaluate('Boolean(document.querySelector("#coursetree"))').catch(() => false);
             if (hasTree) return cur;
@@ -786,7 +804,7 @@ export async function openChapterStudyUrl(browser, chapter) {
         }
     }
 
-    return browser.getCurrentUrl();
+    return browser.getCurrentUrl().catch(() => '');
 }
 
 const EXAM_STATUS_READONLY_EXPR = `(() => {
@@ -810,13 +828,17 @@ const EXAM_STATUS_READONLY_EXPR = `(() => {
         seen.add(txt);
         const condMatch = txt.match(/(完成\\s*\\d+(?:\\.\\d+)?%\\s*任务点可参加考试|需完成[^\\s。；;]{2,24}参加考试)/);
         const remainMatch = txt.match(/(剩余\\s*\\d+\\s*(?:天|小时|分钟)[^\\s。；;]*|截止时间\\s*[:：]?\\s*[\\d\\-/: ]{8,20})/);
-        const scoreMatch = txt.match(/(\\d+(?:\\.\\d+)?\\s*分)/);
+        const scoreMatch = txt.match(/(?:成绩|得分|分数)\\s*[:：]?\\s*(\\d+(?:\\.\\d+)?\\s*分)(?!钟)/)
+            || (!/(?:满分|总分)\\s*[:：]?\\s*\\d+(?:\\.\\d+)?\\s*分/.test(txt)
+                ? txt.match(/(?:^|[\\s，,；;（(])(\\d+(?:\\.\\d+)?\\s*分)(?!钟)/)
+                : null);
         let status = 'ready';
-        if (/已完成|已提交|已批阅/.test(txt) || (scoreMatch && !/待做/.test(txt))) status = 'completed';
+        if (/已完成|已提交|已批阅/.test(txt)) status = 'completed';
         else if (condMatch) status = 'locked';
         else if (/已过期|已结束|已截止/.test(txt)) status = 'expired';
         else if (/未开始|未开放/.test(txt)) status = 'upcoming';
         else if (/待做|去考试|进入考试|继续考试/.test(txt)) status = 'ready';
+        else if (scoreMatch) status = 'completed';
         const titleEl = el.querySelector('.overHidden2, .tit, h3, a, p, span');
         const title = clean(titleEl?.textContent || txt.slice(0, 40)).slice(0, 60);
         records.push({
@@ -835,6 +857,138 @@ const EXAM_STATUS_READONLY_EXPR = `(() => {
     }
     return null;
 })()`;
+
+const COURSE_EXAMS_DETAIL_EXPR = `(() => {
+    const clean = (s) => String(s || '').replace(/\\s+/g, ' ').trim();
+    const visible = (el) => Boolean(el && el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden');
+    const bodyText = clean(document.body?.innerText || '');
+    if (!bodyText || bodyText.length < 4) return null;
+
+    const examItems = Array.from(document.querySelectorAll('.bottomList li, .examList li, .ulDiv li, .content_list li, .exam_item, tr')).filter((el) => {
+        if (!visible(el)) return false;
+        const t = clean(el.innerText);
+        return t.length >= 6 && t.length <= 600 && /(待做|已完成|已过期|未开始|剩余|任务点可参加考试|分数|去考试|进入考试|继续考试|考试|Exam)/i.test(t);
+    });
+
+    const records = [];
+    const seen = new Set();
+    for (const el of examItems) {
+        const txt = clean(el.innerText);
+        if (seen.has(txt)) continue;
+        seen.add(txt);
+        const condMatch = txt.match(/(完成\\s*\\d+(?:\\.\\d+)?%\\s*任务点可参加考试|需完成[^\\s。；;]{2,24}参加考试)/);
+        const remainMatch = txt.match(/(剩余\\s*\\d+\\s*(?:天|小时|分钟)[^\\s。；;]*|截止时间\\s*[:：]?\\s*[\\d\\-/: ]{8,20})/);
+        const scoreMatch = txt.match(/(?:成绩|得分|分数)\\s*[:：]?\\s*(\\d+(?:\\.\\d+)?\\s*分)(?!钟)/)
+            || (!/(?:满分|总分)\\s*[:：]?\\s*\\d+(?:\\.\\d+)?\\s*分/.test(txt)
+                ? txt.match(/(?:^|[\\s，,；;（(])(\\d+(?:\\.\\d+)?\\s*分)(?!钟)/)
+                : null);
+        let status = 'ready';
+        if (/已完成|已提交|已批阅/.test(txt)) status = 'completed';
+        else if (condMatch) status = 'locked';
+        else if (/已过期|已结束|已截止/.test(txt)) status = 'expired';
+        else if (/未开始|未开放/.test(txt)) status = 'upcoming';
+        else if (/待做|去考试|进入考试|继续考试/.test(txt)) status = 'ready';
+        else if (scoreMatch) status = 'completed';
+
+        let title = '';
+        for (const sel of ['.overHidden2', '.tit', 'h3', 'a', 'p', 'span']) {
+            const node = el.querySelector(sel);
+            const cand = clean(node?.textContent || '');
+            if (cand && cand.length >= 2 && !/^(?:待做|已完成|已提交|未开始|已过期|去考试|进入考试)$/.test(cand)) {
+                title = cand.slice(0, 80);
+                break;
+            }
+        }
+        if (!title) title = clean(txt.slice(0, 48)).slice(0, 80);
+
+        let examUrl = '';
+        const linkCandidates = [el, ...Array.from(el.querySelectorAll('a[href], [data], [data-url], [onclick]'))];
+        for (const node of linkCandidates) {
+            const raw = (node.getAttribute?.('data-url') || node.getAttribute?.('href') || node.getAttribute?.('data') || '').trim();
+            if (raw && !/^(?:javascript:|#)/i.test(raw) && (/^(?:https?:\\/\\/|\\/)/i.test(raw) || raw.includes('/') || raw.includes('?'))) {
+                try {
+                    const abs = new URL(raw, location.href).href;
+                    if (/chaoxing\\.com/i.test(abs)) {
+                        examUrl = abs;
+                        break;
+                    }
+                } catch { /* ignore */ }
+            }
+            const oc = String(node.getAttribute?.('onclick') || '');
+            const urlInOc = oc.match(/['"](https?:\\/\\/[^'"]*chaoxing\\.com[^'"]*|\\/[^'"]*exam[^'"]*)['"]/i)?.[1] || '';
+            if (urlInOc) {
+                try {
+                    examUrl = new URL(urlInOc, location.href).href;
+                    break;
+                } catch { /* ignore */ }
+            }
+        }
+
+        records.push({
+            title,
+            status,
+            condition: condMatch ? condMatch[1] : '',
+            deadline: remainMatch ? remainMatch[1] : '',
+            scoreText: scoreMatch ? scoreMatch[1] : '',
+            examUrl,
+        });
+        if (records.length >= 25) break;
+    }
+
+    if (records.length > 0) return { found: true, exams: records };
+    if (/暂无考试|还没有考试|没有考试|No exam/i.test(bodyText)) {
+        return { found: true, exams: [] };
+    }
+    return null;
+})()`;
+
+/**
+ * 读取指定课程下的考试列表（严格只读，绝不点击进入考场）
+ */
+export async function fetchCourseExams(browser, courseUrl) {
+    if (!courseUrl || !/^https?:\/\//i.test(courseUrl)) {
+        throw new Error('缺少有效的学习通课程链接');
+    }
+    await browser.navigate(courseUrl, 25000);
+    const landed = await browser.getCurrentUrl().catch(() => courseUrl);
+    if (/passport2\.chaoxing\.com\/login/i.test(landed)) {
+        throw new Error('学习通登录态已失效，请先重新扫码登录');
+    }
+    const courseTitle = String(
+        await browser.pageCdp?.evaluate('document.title || ""', { timeoutMs: 4000 }).catch(() => '') || '',
+    ).replace(/\s*[-_|].*$/, '').trim();
+
+    const clickedExamTab = await browser.evaluateAllFrames(`(() => {
+        const navs = Array.from(document.querySelectorAll('a, li, span, div')).filter((el) => {
+            if (!el.getClientRects().length) return false;
+            const txt = (el.textContent || '').replace(/\\s+/g, '');
+            return txt === '考试';
+        });
+        const target = navs.find((el) => el.tagName === 'A' && el.closest('.nav-content, .left, nav, ul, .menu, .course_nav'))
+            || navs.find((el) => el.closest('.nav-content, .left, nav, ul, .menu, .course_nav'))
+            || navs[0];
+        if (target) { (target.querySelector?.('a') || target).click(); return true; }
+        return false;
+    })()`, { timeoutMs: 4000 }).catch(() => []);
+
+    if (!clickedExamTab.some((r) => r.value === true)) {
+        return { courseUrl, courseTitle, exams: [] };
+    }
+
+    for (let attempt = 0; attempt < 6; attempt++) {
+        await sleepDelay(700);
+        const examFrames = await browser.evaluateAllFrames(COURSE_EXAMS_DETAIL_EXPR, { timeoutMs: 5000 }).catch(() => []);
+        const hit = examFrames.map((f) => f.value).find((v) => v && v.found);
+        if (hit) {
+            return {
+                courseUrl,
+                courseTitle,
+                exams: Array.isArray(hit.exams) ? hit.exams : [],
+            };
+        }
+    }
+    return { courseUrl, courseTitle, exams: [] };
+}
 
 /**
  * 单浏览器串行只读体检：扫描指定用户的课程任务点进度及考试解锁/截止倒计时（严禁进入考场或触发任何作答）。
